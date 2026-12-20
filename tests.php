@@ -1312,6 +1312,154 @@ $r = req('GET', '/');
 assertContains('<meta name="wtest" content="1">', $r['body'], 'custom_scripts are injected into the page');
 req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['custom_scripts' => '']]);
 
+// ─── PUBLIC RENDER PAGINATION (unauthenticated DoS) ───────
+group('Public Render Pagination');
+
+// 12 published posts with controlled future dates (newest = 12) plus
+// newer drafts sharing the tag/term: drafts must neither leak into nor
+// displace any public listing, and totals must count published only.
+$renderInsert = getDb()->prepare(
+    'INSERT INTO posts (id, title, slug, body, excerpt, cover_image, keywords, meta_description,
+                        reading_time, status, tags, created_at, updated_at, published_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+);
+for ($i = 1; $i <= 12; $i++) {
+    $date = sprintf('2027-01-%02dT00:00:00Z', $i);
+    $renderInsert->execute([
+        "render-page-$i", sprintf('RenderPage %02d', $i), "render-page-$i",
+        'renderquixotic body ' . $i, '', '', '', '', 1, 'published',
+        '["renderpage"]', $date, $date, $date,
+    ]);
+}
+for ($i = 1; $i <= 3; $i++) {
+    $date = sprintf('2027-02-%02dT00:00:00Z', $i);
+    $renderInsert->execute([
+        "render-draft-$i", "RenderDraft $i", "render-draft-$i",
+        'renderquixotic draftsecret ' . str_repeat('# draft ', 2000), '', '', '', '', 1, 'draft',
+        '["renderpage","draftonlytag"]', $date, $date, $date,
+    ]);
+}
+
+// Home/tag listing: SQL page of 10, newest first, total from published only.
+$r = req('GET', '/?tag=renderpage');
+assertSame(200, $r['status'], 'tagged render listing returns 200');
+assertSame(10, substr_count($r['body'], 'class="post-card"'), 'home page 1 shows exactly one page of cards');
+assertContains('RenderPage 12', $r['body'], 'home page 1 starts with the newest published post');
+assertContains('RenderPage 03', $r['body'], 'home page 1 ends at the tenth newest published post');
+assertNotContains('RenderPage 02', $r['body'], 'home page 1 does not load page 2 posts');
+assertTrue(
+    strpos($r['body'], 'RenderPage 12') < strpos($r['body'], 'RenderPage 11'),
+    'home ordering is newest first'
+);
+assertContains('1 / 2', $r['body'], 'home pagination total counts published posts only');
+assertNotContains('RenderDraft', $r['body'], 'home excludes drafts');
+assertNotContains('draftsecret', $r['body'], 'home does not leak draft bodies');
+assertNotContains('data-filter="draftonlytag"', $r['body'], 'sidebar tags exclude draft-only tags');
+
+$r = req('GET', '/?tag=renderpage&page=2');
+assertSame(2, substr_count($r['body'], 'class="post-card"'), 'home page 2 shows the remaining cards');
+assertContains('RenderPage 02', $r['body'], 'home page 2 lists the older posts');
+assertContains('RenderPage 01', $r['body'], 'home page 2 lists the oldest post');
+assertNotContains('RenderPage 12', $r['body'], 'home page 2 does not repeat page 1');
+assertContains('2 / 2', $r['body'], 'home page 2 pagination info is correct');
+assertNotContains('RenderDraft', $r['body'], 'home page 2 excludes drafts');
+
+// Search: paginated in SQL, drafts excluded from results and totals.
+$r = req('GET', '/search?q=renderquixotic');
+assertSame(200, $r['status'], 'render search returns 200');
+assertSame(10, substr_count($r['body'], 'class="post-card"'), 'search page 1 shows exactly one page of cards');
+assertContains('1 / 2', $r['body'], 'search pagination total counts published matches only');
+assertNotContains('RenderDraft', $r['body'], 'search excludes drafts');
+assertNotContains('draftsecret', $r['body'], 'search does not leak draft bodies');
+$searchPage1 = $r['body'];
+$r = req('GET', '/search?q=renderquixotic&page=2');
+assertSame(2, substr_count($r['body'], 'class="post-card"'), 'search page 2 shows the remaining cards');
+assertContains('2 / 2', $r['body'], 'search page 2 pagination info is correct');
+for ($i = 1; $i <= 12; $i++) {
+    $title = sprintf('RenderPage %02d', $i);
+    assertTrue(
+        str_contains($searchPage1, $title) xor str_contains($r['body'], $title),
+        "search pages partition $title exactly once"
+    );
+}
+
+// Short-query LIKE fallback is paginated and draft-free too.
+$r = req('GET', '/search?q=Re');
+assertSame(200, $r['status'], 'short render search returns 200');
+assertNotContains('RenderDraft', $r['body'], 'short search excludes drafts');
+
+// API list: published-only SQL page, ordering and totals preserved.
+$r = req('GET', '/api/posts?page=1&limit=5');
+assertSame(200, $r['status'], 'render API list returns 200');
+assertSame(5, count($r['json']['posts'] ?? []), 'API page 1 returns the requested limit');
+assertSame(
+    ['render-page-12', 'render-page-11', 'render-page-10', 'render-page-9', 'render-page-8'],
+    array_column($r['json']['posts'] ?? [], 'slug'),
+    'API ordering is newest published first, drafts do not displace'
+);
+assertTrue(($r['json']['pagination']['total'] ?? 0) >= 12, 'API total counts published posts');
+assertSame(
+    (int) ceil(($r['json']['pagination']['total'] ?? 0) / 5),
+    $r['json']['pagination']['pages'] ?? null,
+    'API page count derives from the published total'
+);
+$apiTotal = $r['json']['pagination']['total'] ?? 0;
+$r = req('GET', '/api/posts?page=2&limit=5');
+assertSame(
+    ['render-page-7', 'render-page-6', 'render-page-5', 'render-page-4', 'render-page-3'],
+    array_column($r['json']['posts'] ?? [], 'slug'),
+    'API page 2 continues the published ordering'
+);
+assertSame($apiTotal, $r['json']['pagination']['total'] ?? null, 'API total is stable across pages');
+$r = req('GET', '/api/posts?limit=100');
+assertNotContains('RenderDraft', $r['body'], 'API list excludes drafts');
+assertNotContains('draftsecret', $r['body'], 'API list does not leak draft bodies');
+assertTrue(
+    array_unique(array_column($r['json']['posts'] ?? [], 'status')) === ['published'],
+    'API list returns published status only'
+);
+
+// Feed: newest 20 published only.
+$r = req('GET', '/feed.xml');
+assertSame(200, $r['status'], 'render feed returns 200');
+assertTrue(substr_count($r['body'], '<item>') <= 20, 'feed is capped at 20 items');
+assertContains('<title>RenderPage 12</title>', $r['body'], 'feed starts from the newest published post');
+assertTrue(
+    strpos($r['body'], 'RenderPage 12') < strpos($r['body'], 'RenderPage 11'),
+    'feed ordering is newest first'
+);
+assertNotContains('RenderDraft', $r['body'], 'feed excludes drafts');
+assertNotContains('draftsecret', $r['body'], 'feed does not leak draft bodies');
+
+// Post page neighbours come from published posts only.
+$r = req('GET', '/post/render-page-12');
+assertSame(200, $r['status'], 'newest render post returns 200');
+assertContains('RenderPage 11', $r['body'], 'post page next neighbour is the older published post');
+assertNotContains('RenderDraft', $r['body'], 'a newer draft is not the prev neighbour');
+$r = req('GET', '/post/render-page-6');
+assertContains('/post/render-page-7', $r['body'], 'post page prev neighbour is the newer published post');
+assertContains('/post/render-page-5', $r['body'], 'post page next neighbour is the older published post');
+
+// Page/query caps.
+$_GET['page'] = '999999999';
+assertSame(MAX_PUBLIC_PAGE, publicPageParam(), 'public page parameter is capped');
+$_GET['page'] = '-3';
+assertSame(1, publicPageParam(), 'public page parameter floors at 1');
+unset($_GET['page']);
+assertSame(MAX_SEARCH_QUERY_LENGTH, mb_strlen(cappedSearchQuery(str_repeat('x', 5000))), 'search query is capped');
+$r = req('GET', '/api/posts?page=999999999&limit=5');
+assertSame(200, $r['status'], 'huge API page returns 200');
+assertSame(MAX_PUBLIC_PAGE, $r['json']['pagination']['page'] ?? null, 'huge API page is clamped to the cap');
+assertSame([], $r['json']['posts'] ?? null, 'clamped API page beyond the end is empty');
+assertSame($apiTotal, $r['json']['pagination']['total'] ?? null, 'clamped API page keeps the published total');
+$r = req('GET', '/?tag=renderpage&page=999999999');
+assertSame(200, $r['status'], 'huge home page returns 200');
+assertNotContains('RenderDraft', $r['body'], 'huge home page excludes drafts');
+$r = req('GET', '/search?q=' . urlencode(str_repeat('renderquixotic ', 100)));
+assertSame(200, $r['status'], 'oversized search query returns 200');
+assertContains('RenderPage', $r['body'], 'oversized search query is truncated, not rejected');
+assertNotContains('RenderDraft', $r['body'], 'oversized search query excludes drafts');
+
 // ─── IMPORTER ─────────────────────────────────────────────
 group('Importer');
 
