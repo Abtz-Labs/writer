@@ -7,6 +7,7 @@ DirectoryIndex index.php
   # Never serve sensitive files
   RewriteRule \.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$ - [R=404,L]
   RewriteRule ^(tests|import)\.php$ - [R=404,L]
+  RewriteRule ^setup-token\.txt$ - [R=404,L]
   RewriteRule (^|/)\. - [R=404,L]
   # Front controller
   RewriteCond %{REQUEST_FILENAME} !-f
