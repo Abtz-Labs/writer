@@ -490,6 +490,63 @@ assertTrue(
 );
 assertSame('my-test-post', inferMetadata('My Test Post', '')['slug'], 'inferMetadata generates slug from title');
 
+// ─── CLIENT IP / TRUSTED PROXY ────────────────────────────
+group('Client IP Trusted Proxy');
+
+$savedServer = $_SERVER;
+$savedTrustProxy = getenv('WRITER_TRUST_PROXY');
+unset($_ENV['WRITER_TRUST_PROXY'], $_SERVER['WRITER_TRUST_PROXY']);
+$_SERVER['REMOTE_ADDR'] = '192.0.2.10';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.1';
+$_SERVER['HTTP_X_REAL_IP'] = '203.0.113.2';
+$_SERVER['HTTP_CF_CONNECTING_IP'] = '203.0.113.3';
+
+putenv('WRITER_TRUST_PROXY');
+assertSame('192.0.2.10', clientIp(), 'by default forwarding headers are ignored for REMOTE_ADDR');
+
+putenv('WRITER_TRUST_PROXY=cloudflare');
+assertSame('203.0.113.3', clientIp(), 'cloudflare mode honours CF-Connecting-IP over spoofed XFF');
+$_SERVER['HTTP_CF_CONNECTING_IP'] = 'not-an-ip';
+assertSame('192.0.2.10', clientIp(), 'cloudflare mode ignores an invalid CF-Connecting-IP');
+unset($_SERVER['HTTP_CF_CONNECTING_IP']);
+assertSame('192.0.2.10', clientIp(), 'cloudflare mode without the header falls back to REMOTE_ADDR');
+
+putenv('WRITER_TRUST_PROXY=1');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.1, 198.51.100.23';
+assertSame('198.51.100.23', clientIp(), 'proxy mode uses the XFF entry appended by the proxy, not the client-supplied first');
+unset($_SERVER['HTTP_X_FORWARDED_FOR']);
+assertSame('203.0.113.2', clientIp(), 'proxy mode falls back to X-Real-IP without XFF');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.23, garbage';
+$_SERVER['HTTP_X_REAL_IP'] = 'also-garbage';
+assertSame('192.0.2.10', clientIp(), 'proxy mode ignores invalid forwarding headers');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '2001:db8::1';
+assertSame('2001:db8::1', clientIp(), 'proxy mode accepts a valid IPv6 XFF entry');
+
+putenv('WRITER_TRUST_PROXY=yes');
+assertSame('192.0.2.10', clientIp(), 'an unrecognised WRITER_TRUST_PROXY value fails closed to REMOTE_ADDR');
+
+putenv('WRITER_TRUST_PROXY');
+$_SERVER['REMOTE_ADDR'] = 'not-an-ip';
+assertSame('0.0.0.0', clientIp(), 'an invalid REMOTE_ADDR is ignored');
+
+$_SERVER = $savedServer;
+if ($savedTrustProxy === false) {
+    putenv('WRITER_TRUST_PROXY');
+} else {
+    putenv('WRITER_TRUST_PROXY=' . $savedTrustProxy);
+}
+
+// The limiter prunes expired rows globally and counts atomically.
+$oldAt = time() - 7200;
+getDb()->prepare("INSERT INTO login_attempts (bucket, ip, attempted_at, success) VALUES ('login', '203.0.113.99', ?, 0), ('onboarding', '203.0.113.98', ?, 0)")
+    ->execute([$oldAt, $oldAt]);
+assertSame(false, rateLimitExceeded('unittest', '192.0.2.55', 2, 900), 'first limiter attempt is allowed');
+assertSame(false, rateLimitExceeded('unittest', '192.0.2.55', 2, 900), 'second limiter attempt is allowed');
+assertSame(true, rateLimitExceeded('unittest', '192.0.2.55', 2, 900), 'third limiter attempt exceeds the max');
+$stale = (int) getDb()->query("SELECT COUNT(*) FROM login_attempts WHERE ip IN ('203.0.113.99', '203.0.113.98')")->fetchColumn();
+assertSame(0, $stale, 'expired attempts from other buckets/IPs are pruned globally');
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'unittest'");
+
 // ─── API: DOCS + SECURITY HEADERS ─────────────────────────
 group('API Docs & Headers');
 
@@ -757,12 +814,15 @@ assertSame('https://cdn.example.com', $r['json']['csp_script_domains'] ?? null, 
 // ─── ONBOARDING RATE LIMIT ────────────────────────────────
 group('Onboarding Rate Limit');
 
-$rlHeaders = ['X-Real-IP' => '203.0.113.77'];
+// No WRITER_TRUST_PROXY on the test server: rotating spoofed forwarding
+// headers must not rotate the rate-limit bucket away from REMOTE_ADDR.
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'onboarding'");
 for ($i = 1; $i <= 5; $i++) {
-    $r = req('POST', '/api/onboarding', ['headers' => $rlHeaders, 'json' => ['title' => 'RL']]);
+    $spoof = ['X-Real-IP' => "203.0.113.{$i}", 'X-Forwarded-For' => "198.51.100.{$i}"];
+    $r = req('POST', '/api/onboarding', ['headers' => $spoof, 'json' => ['title' => 'RL']]);
     assertSame(400, $r['status'], "onboarding attempt {$i} is allowed through (400 conflict)");
 }
-$r = req('POST', '/api/onboarding', ['headers' => $rlHeaders, 'json' => ['title' => 'RL']]);
+$r = req('POST', '/api/onboarding', ['headers' => ['X-Real-IP' => '203.0.113.99', 'X-Forwarded-For' => '198.51.100.99'], 'json' => ['title' => 'RL']]);
 assertSame(429, $r['status'], 'sixth onboarding attempt is rate limited');
 assertContains('Too many onboarding', $r['json']['message'] ?? '', 'rate-limit message matches');
 
@@ -987,17 +1047,26 @@ assertSame(404, $r['status'], 'logout clears the session');
 // ─── LOGIN RATE LIMIT ─────────────────────────────────────
 group('Login Rate Limit');
 
-$ip = '198.51.100.60';
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'login'");
 $jar = newSession();
-$get = req('GET', '/login', ['cookie' => $jar, 'headers' => ['X-Real-IP' => $ip]]);
+$get = req('GET', '/login', ['cookie' => $jar]);
 $csrf = csrfFrom($get['body']);
+// Rotating spoofed X-Real-IP/X-Forwarded-For must not evade the limiter:
+// without WRITER_TRUST_PROXY the bucket stays on REMOTE_ADDR.
 for ($i = 1; $i <= 5; $i++) {
-    $r = req('POST', '/login', ['cookie' => $jar, 'headers' => ['X-Real-IP' => $ip], 'form' => ['_csrf' => $csrf, 'username' => 'admin', 'password' => 'wrong']]);
+    $spoof = ['X-Real-IP' => "198.51.100.{$i}", 'X-Forwarded-For' => "203.0.113.{$i}"];
+    $r = req('POST', '/login', ['cookie' => $jar, 'headers' => $spoof, 'form' => ['_csrf' => $csrf, 'username' => 'admin', 'password' => 'wrong']]);
     assertSame(200, $r['status'], "failed login attempt $i is allowed");
 }
-$r = req('POST', '/login', ['cookie' => $jar, 'headers' => ['X-Real-IP' => $ip], 'form' => ['_csrf' => $csrf, 'username' => 'admin', 'password' => 'wrong']]);
-assertSame(429, $r['status'], 'the sixth failed login is rate limited');
+$r = req('POST', '/login', ['cookie' => $jar, 'headers' => ['X-Real-IP' => '198.51.100.99', 'X-Forwarded-For' => '203.0.113.99'], 'form' => ['_csrf' => $csrf, 'username' => 'admin', 'password' => 'wrong']]);
+assertSame(429, $r['status'], 'the sixth failed login is rate limited despite rotated spoofed headers');
 
+// A CSRF failure is rejected before the limiter, so it is never counted
+// (and here, while limited, still answers 403 rather than 429).
+$r = req('POST', '/login', ['cookie' => $jar, 'form' => ['username' => 'admin', 'password' => 'wrong']]);
+assertSame(403, $r['status'], 'a login without CSRF is forbidden before rate limiting');
+
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'login'");
 for ($i = 1; $i <= 6; $i++) {
     $login = webLogin('s3cret-pw', 'admin', '198.51.100.61');
     assertSame(302, $login['post']['status'], "successful login $i is never rate limited");
@@ -1257,7 +1326,7 @@ assertSame(401, $r['status'], 'PUT /api/settings/credentials requires a token');
 $r = req('POST', '/api/confirm/abc123');
 assertSame(401, $r['status'], 'POST /api/confirm/:token requires a token');
 
-// CSRF on the web login/logout forms (fresh IP to dodge the login limiter).
+// CSRF on the web login/logout forms (checked before the login limiter).
 $csrfJar = newSession();
 $r = req('POST', '/login', ['cookie' => $csrfJar, 'headers' => ['X-Real-IP' => '203.0.113.7'], 'form' => ['username' => 'admin', 'password' => 'panel-pass']]);
 assertSame(403, $r['status'], 'POST /login without CSRF is forbidden');
