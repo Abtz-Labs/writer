@@ -47,8 +47,12 @@ build step and no package manager.
    by PHP.
 2. Make sure the directory is writable, or point `WRITER_DB_PATH` at a writable
    location (recommended — keep the database outside the web root).
-3. Open it in a browser. The setup screen asks for the blog title, author, and admin
-   credentials. Save the auth token and recovery key it shows — they are shown once.
+3. Open it in a browser. The setup screen asks for a **setup token**, the blog title,
+   author, and admin credentials. The setup token proves you control the server, so
+   nobody else can claim a fresh install first: on first boot Writer generates it in
+   `setup-token.txt` beside the database file (owner-only, `0600`; deleted after setup),
+   or set `WRITER_SETUP_TOKEN` yourself before first run and paste that value instead.
+   Save the auth token and recovery key it shows — they are shown once.
 
 For development (requires [just](https://github.com/casey/just)):
 
@@ -73,11 +77,12 @@ php -S localhost:8080 index.php
 
 ## Configuration
 
-Writer reads one environment variable:
+Writer reads two environment variables:
 
-| Variable          | Default                     | Purpose                                        |
-| ----------------- | --------------------------- | ---------------------------------------------- |
-| `WRITER_DB_PATH`  | `writer.sqlite` beside the app | Path to the SQLite database file            |
+| Variable             | Default                        | Purpose                                        |
+| -------------------- | ------------------------------ | ---------------------------------------------- |
+| `WRITER_DB_PATH`     | `writer.sqlite` beside the app | Path to the SQLite database file               |
+| `WRITER_SETUP_TOKEN` | generated `setup-token.txt`    | First-run setup token (only needed before onboarding; unset it after setup) |
 
 Example:
 
@@ -152,8 +157,9 @@ For production, serve Writer behind Apache or Nginx with PHP-FPM.
 
 - **Database location.** Keep `writer.sqlite` outside the web root and set
   `WRITER_DB_PATH` in the vhost, `.htaccess` (`SetEnv`), or FastCGI params.
-- **Deny direct file access.** Writer blocks `.sqlite`, `.env` and `.git` paths
-  internally; your web server should enforce it too.
+- **Deny direct file access.** Writer blocks `.sqlite`, `.env`, `.git` and
+  `setup-token.txt` paths internally; your web server should enforce it too
+  (the included `.htaccess` does; add the Nginx rule below).
 - **Do not deploy `tests.php` or `import.php`.** Both are development-only.
 
 ### Apache
@@ -166,6 +172,7 @@ sensitive files. It needs `mod_rewrite` and `AllowOverride All`.
 ```nginx
 location ~ \.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$ { deny all; }
 location ~ /\.git { deny all; }
+location = /setup-token.txt { return 404; }
 location = /tests.php { return 404; }
 location = /import.php { return 404; }
 
