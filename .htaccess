@@ -4,10 +4,25 @@ DirectoryIndex index.php
 
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  # Never serve sensitive files
-  RewriteRule \.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$ - [R=404,L]
-  RewriteRule ^(tests|import)\.php$ - [R=404,L]
+  # Never serve sensitive files (mirrors the cli-server guard in index.php).
+  # Static assets that must keep working (assets/fonts/*.ttf,
+  # og-images/*.png) match none of these patterns.
+  # Database files and their WAL/SHM/journal sidecars
+  RewriteRule \.(sqlite3?|db)(-(wal|shm|journal))?$ - [R=404,L,NC]
+  # Dumps, backups, logs, archives, editor leftovers
+  RewriteRule \.(sql|bak|bkp|log|zip|tar\.gz|tgz|swp|swo|orig)$ - [R=404,L,NC]
+  RewriteRule ~$ - [R=404,L]
+  # Dotfiles/dot-dirs anywhere: .env, .env.local, .htaccess, .git/...
   RewriteRule (^|/)\. - [R=404,L]
+  # Prefixed env files: foo.env, foo.env.production
+  RewriteRule \.env(\..*)?$ - [R=404,L,NC]
+  RewriteRule (^|/)(tests|import)\.php$ - [R=404,L,NC]
+  # Importer source data is never public
+  RewriteRule (^|/)storage/ - [R=404,L,NC]
+  # Docs/data files (the /docs page itself has no extension and is fine)
+  RewriteRule (^|/)(storage|docs)/.*\.(json|md)$ - [R=404,L,NC]
+  # Deploy config (bare.config.json lists servers/webroots)
+  RewriteRule (^|/)[^/]*\.config\.json$ - [R=404,L,NC]
   # Front controller
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteRule ^ index.php [QSA,L]
