@@ -367,10 +367,86 @@ function requireJsonBody(): void
   }
 }
 
+/**
+ * Validate a Host header value against an allowlist pattern: a DNS name
+ * (dot-separated labels, optional trailing dot), an IPv4 address, or a
+ * bracketed IPv6 literal, each with an optional port. Returns the
+ * normalised (lowercased) host[:port], or null for anything else —
+ * userinfo, paths, whitespace, markup, out-of-range ports, etc. — so a
+ * spoofed Host is never reflected into generated URLs (e.g. the RSS feed,
+ * whose public cache would otherwise poison links for every reader).
+ */
+function validatedHost(?string $host): ?string
+{
+  if ($host === null) {
+    return null;
+  }
+  $host = strtolower(trim($host));
+  if ($host === '' || strlen($host) > 255) {
+    return null;
+  }
+  if (str_starts_with($host, '[')) {
+    if (!preg_match('/^\[([0-9a-f:]+)\](?::([0-9]{1,5}))?$/', $host, $m)) {
+      return null;
+    }
+    if (filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+      return null;
+    }
+    $port = isset($m[2]) && $m[2] !== '' ? (int) $m[2] : null;
+    if ($port !== null && ($port < 1 || $port > 65535)) {
+      return null;
+    }
+    return '[' . $m[1] . ']' . ($port !== null ? ':' . $port : '');
+  }
+  $label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+  if (!preg_match('/^(' . $label . '(?:\.' . $label . ')*\.?)(?::([0-9]{1,5}))?$/', $host, $m)) {
+    return null;
+  }
+  $name = $m[1];
+  if (strlen(rtrim($name, '.')) > 253) {
+    return null;
+  }
+  // All-numeric dotted values must be a real IPv4 address, not e.g. 999.1.1.1.
+  if (preg_match('/^[0-9.]+$/', rtrim($name, '.'))
+    && filter_var(rtrim($name, '.'), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+    return null;
+  }
+  $port = isset($m[2]) && $m[2] !== '' ? (int) $m[2] : null;
+  if ($port !== null && ($port < 1 || $port > 65535)) {
+    return null;
+  }
+  return $name . ($port !== null ? ':' . $port : '');
+}
+
+/**
+ * Absolute base URL for generated links, or '' (relative links) when no
+ * trustworthy host is available. WRITER_BASE_URL, when set to a valid
+ * http(s) URL, pins the canonical origin and the Host header is ignored
+ * entirely; otherwise the Host header is used only if it passes
+ * validatedHost(). A syntactically valid but foreign Host is still
+ * honoured (virtual hosting) — pin WRITER_BASE_URL to prevent that.
+ */
 function baseUrl(): string
 {
+  $configured = getenv('WRITER_BASE_URL');
+  if (is_string($configured) && trim($configured) !== '') {
+    $parts = parse_url(trim($configured));
+    if (is_array($parts)
+      && in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true)
+      && !isset($parts['user']) && !isset($parts['pass'])
+      && !isset($parts['query']) && !isset($parts['fragment'])) {
+      $host = validatedHost(($parts['host'] ?? '') . (isset($parts['port']) ? ':' . $parts['port'] : ''));
+      if ($host !== null) {
+        return strtolower($parts['scheme']) . '://' . $host . rtrim($parts['path'] ?? '', '/');
+      }
+    }
+    // Invalid configuration is ignored rather than reflected.
+  }
+  $host = validatedHost($_SERVER['HTTP_HOST'] ?? null);
+  if ($host === null) {
+    return '';
+  }
   $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-  $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
   return $scheme . '://' . $host;
 }
 
@@ -1792,10 +1868,18 @@ function escapeXml(?string $value): string
   if ($value === null || $value === '') {
     return '';
   }
+  // Strip characters XML 1.0 forbids outright (most C0 controls, U+FFFE,
+  // U+FFFF); leaving them in would make the whole feed unparseable.
+  $pattern = '/[^\x09\x0A\x0D\x20-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u';
+  $clean = preg_replace($pattern, '', $value);
+  if ($clean === null) {
+    // Invalid UTF-8: substitute the broken bytes, then strip again.
+    $clean = preg_replace($pattern, '', mb_convert_encoding($value, 'UTF-8', 'UTF-8')) ?? '';
+  }
   return str_replace(
     ['&', '<', '>', '"', "'"],
     ['&amp;', '&lt;', '&gt;', '&quot;', '&apos;'],
-    $value
+    $clean
   );
 }
 
@@ -1821,13 +1905,15 @@ function serveFeed(array $m): never
 
   $items = '';
   foreach (array_slice($published, 0, 20) as $post) {
-    $postUrl = $base . '/post/' . $post['slug'];
+    $postUrl = $base . '/post/' . rawurlencode($post['slug']);
     $items .= "\n    <item>"
       . "\n      <title>" . escapeXml($post['title']) . "</title>"
-      . "\n      <link>" . $postUrl . "</link>"
-      . "\n      <description><![CDATA[" . ($post['excerpt'] ?: $post['meta_description'] ?: '') . "]]></description>"
+      . "\n      <link>" . escapeXml($postUrl) . "</link>"
+      // No CDATA: an excerpt containing "]]>" would break out of it and
+      // inject raw markup into the feed. Plain escaped text cannot.
+      . "\n      <description>" . escapeXml($post['excerpt'] ?: $post['meta_description'] ?: '') . "</description>"
       . "\n      <pubDate>" . httpDate($post['published_at']) . "</pubDate>"
-      . "\n      <guid isPermaLink=\"true\">" . $postUrl . "</guid>"
+      . "\n      <guid isPermaLink=\"" . ($base !== '' ? 'true' : 'false') . "\">" . escapeXml($postUrl) . "</guid>"
       . "\n    </item>";
   }
 
@@ -1835,7 +1921,7 @@ function serveFeed(array $m): never
     . "\n<rss version=\"2.0\">"
     . "\n  <channel>"
     . "\n    <title>" . escapeXml($settings['title'] ?: 'Writer ') . "</title>"
-    . "\n    <link>" . $base . "</link>"
+    . "\n    <link>" . escapeXml($base !== '' ? $base : '/') . "</link>"
     . "\n    <description>" . escapeXml($settings['description'] ?: '') . "</description>"
     . "\n    <language>en-us</language>"
     . "\n    <lastBuildDate>" . $lastBuild . "</lastBuildDate>"
