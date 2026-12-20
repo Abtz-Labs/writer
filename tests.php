@@ -721,6 +721,55 @@ assertTrue(verifyPasswordSecret('s3cret-pw', $stored), 'stored bcrypt verifies t
 $r = req('GET', '/api/settings');
 assertTrue(!array_key_exists('username', $r['json'] ?? []), 'GET settings still hides username');
 
+// ─── SETTINGS COLUMN UPDATES (no credential resurrection) ──
+group('Settings Column Updates');
+
+// Simulate a settings PUT that read the row before a concurrent rotation:
+// it must write only its own columns, never the stale credential values.
+$staleRow = settingsFetch();
+$rotated = executeRotateToken();
+$rotatedToken = $rotated['auth_token'];
+assertTrue($rotatedToken !== $staleRow['auth_token'], 'rotation changes the token');
+$rotatedPasswordHash = hashPasswordSecret('rotated-pw');
+$rotatedRecoveryHash = hashRecoveryKey(generateRecoveryKey());
+settingsUpdateColumns([
+    'password_hash' => $rotatedPasswordHash,
+    'recovery_key_hash' => $rotatedRecoveryHash,
+]);
+assertTrue(settingsUpdateColumns(['title' => 'Stale Title']), 'stale settings save succeeds');
+$afterStale = settingsFetch();
+assertSame('Stale Title', $afterStale['title'], 'stale save writes its own column');
+assertSame($rotatedToken, $afterStale['auth_token'], 'stale save does not resurrect the old auth token');
+assertSame($rotatedPasswordHash, $afterStale['password_hash'], 'stale save does not resurrect the old password hash');
+assertSame($rotatedRecoveryHash, $afterStale['recovery_key_hash'], 'stale save does not resurrect the old recovery hash');
+
+// A failing guard (e.g. token rotated mid-request) writes nothing.
+assertSame(false, settingsUpdateColumns(
+    ['title' => 'Guarded Title'],
+    fn(array $row): bool => hash_equals((string) $row['auth_token'], $staleRow['auth_token'])
+), 'guarded update with a revoked token is refused');
+assertSame('Stale Title', settingsFetch()['title'], 'refused guarded update writes nothing');
+$token = $rotatedToken;
+
+// Credential update still works and leaves the token untouched.
+$r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $token], 'json' => ['username' => 'admin', 'password' => 's3cret-pw']]);
+assertSame(200, $r['status'], 'credentials update works after rotation');
+$stored = getDb()->query("SELECT password_hash FROM settings WHERE id = 'settings'")->fetchColumn();
+assertTrue(verifyPasswordSecret('s3cret-pw', $stored), 'credentials update stores the new password');
+assertSame($token, settingsFetch()['auth_token'], 'credentials update does not change the auth token');
+
+// Rotation still works over HTTP and preserves other columns.
+$r = req('POST', '/api/settings/rotate-token', ['headers' => ['X-Auth-Token' => $token]]);
+$rotUrl = $r['json']['confirmation_url'] ?? '';
+$r = req('POST', $rotUrl, ['headers' => ['X-Auth-Token' => $token]]);
+assertSame(200, $r['status'], 'confirming rotate still returns 200');
+assertTrue(($r['json']['auth_token'] ?? '') !== $token, 'rotation returns a different token');
+$token = $r['json']['auth_token'];
+assertSame('Stale Title', settingsFetch()['title'], 'rotation preserves other settings columns');
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $rotatedToken], 'json' => ['title' => 'Revoked']]);
+assertSame(401, $r['status'], 'revoked token cannot update settings');
+req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Renamed Blog']]);
+
 // ─── CSP SCRIPT DOMAINS ───────────────────────────────────
 group('CSP Script Domains');
 
