@@ -44,6 +44,10 @@ define('OG_FONT_BOLD', __DIR__ . '/assets/fonts/DejaVuSans-Bold.ttf');
 define('GIST_CACHE_TTL', 3600);
 define('SESSION_LIFETIME', 86400);
 define('PAGE_SIZE', 10);
+// Caps for unauthenticated list/search inputs: a huge page must not turn
+// into a huge OFFSET, and a huge query must not reach the FTS parser whole.
+define('MAX_PUBLIC_PAGE', 10000);
+define('MAX_SEARCH_QUERY_LENGTH', 200);
 define('ESM_ORIGIN', 'https://esm.sh');
 define('HLJS_ORIGIN', 'https://cdn.jsdelivr.net');
 define('GIST_DOMAIN', 'gist.github.com');
@@ -1813,14 +1817,16 @@ function serveFeed(array $m): never
 {
   $settings = webSettings();
   $base = baseUrl();
-  [$published] = publishedPostsAndTags();
+  // SQL filters to published and limits to the 20 feed items; drafts and
+  // older posts are never loaded or rendered for a feed request.
+  $published = publishedFeedPosts();
 
   $lastBuild = count($published) > 0
     ? httpDate($published[0]['updated_at'] ?: $published[0]['created_at'])
     : httpDate(isoNow());
 
   $items = '';
-  foreach (array_slice($published, 0, 20) as $post) {
+  foreach ($published as $post) {
     $postUrl = $base . '/post/' . $post['slug'];
     $items .= "\n    <item>"
       . "\n      <title>" . escapeXml($post['title']) . "</title>"
@@ -6136,33 +6142,232 @@ function ftsMatchExpr(string $q): ?string
 }
 
 /**
- * Published posts ranked by FTS5 bm25 (title, slug, tags, keywords, excerpt, body).
- * Queries shorter than 3 chars cannot match a trigram index — fall back to a
- * title LIKE.
+ * Public list/search/feed queries.
+ *
+ * Every unauthenticated listing filters status = 'published' and applies
+ * LIMIT/OFFSET in SQL, so drafts and off-page posts are never loaded, and
+ * markdown is rendered only for the page actually shown (cards do not
+ * render markdown at all — viewPostCard() uses excerpt/firstImage only).
+ * Previously each public request loaded every post, rendered every body
+ * (drafts included), and only then filtered and sliced in PHP, so one
+ * crafted draft body taxed every anonymous hit.
  */
-function searchPublishedPosts(string $q): array
+
+/** Page number from the query string, clamped to [1, MAX_PUBLIC_PAGE]. */
+function publicPageParam(): int
 {
-  $q = jsTrim($q);
+  return min(MAX_PUBLIC_PAGE, max(1, (int) ($_GET['page'] ?? 0) ?: 1));
+}
+
+/** Search query capped before it reaches FTS5 / LIKE. */
+function cappedSearchQuery(string $q): string
+{
+  return mb_substr($q, 0, MAX_SEARCH_QUERY_LENGTH);
+}
+
+/**
+ * Effective publish time as a SQL expression, mirroring rowToPost():
+ * published_at, falling back to created_at, falling back to now.
+ * datetime() also normalizes timezone offsets, like strtotime() did.
+ */
+function publishedAtSql(string $prefix = ''): string
+{
+  return "COALESCE(datetime(NULLIF({$prefix}published_at, '')),"
+    . " datetime(NULLIF({$prefix}created_at, '')), datetime('now'))";
+}
+
+/**
+ * Columns a post card needs. body is included only for the page of rows
+ * actually shown: the card excerpt and first image are derived from it,
+ * exactly as postToView() derived them, but no markdown is rendered.
+ */
+function postCardColumns(string $prefix = ''): string
+{
+  return "{$prefix}slug, {$prefix}title, {$prefix}body, {$prefix}cover_image,"
+    . " {$prefix}reading_time, {$prefix}tags, {$prefix}created_at, {$prefix}published_at";
+}
+
+/** Card view data for one row from postCardColumns(); no bodyHtml. */
+function postToCard(array $row): array
+{
+  $p = rowToPost($row);
+  return [
+    'slug' => $p['slug'],
+    'title' => $p['title'],
+    'tags' => $p['tags'],
+    'excerpt' => generateExcerpt($p['body'], 200),
+    'firstImage' => firstImageFromBody($p['body'], $p['cover_image']),
+    'published_at' => $p['published_at'],
+    'reading_time' => $p['reading_time'],
+  ];
+}
+
+/** Bind LIMIT/OFFSET as integers (SQLite rejects text limits). */
+function bindLimitOffset(PDOStatement $stmt, int $limit, int $offset, int $firstParam): void
+{
+  $stmt->bindValue($firstParam, $limit, PDO::PARAM_INT);
+  $stmt->bindValue($firstParam + 1, $offset, PDO::PARAM_INT);
+}
+
+/** Sorted distinct tags of published posts only (draft tags never leak). */
+function publishedTags(): array
+{
+  $rows = getDb()->query(
+    "SELECT DISTINCT je.value AS tag
+       FROM posts p,
+            json_each(CASE WHEN json_valid(p.tags) AND json_type(p.tags) = 'array'
+                           THEN p.tags ELSE '[]' END) je
+      WHERE p.status = 'published' AND je.type = 'text'"
+  )->fetchAll();
+  $tags = array_column($rows, 'tag');
+  sort($tags);
+  return $tags;
+}
+
+/**
+ * One page of published post cards, newest first, optionally tag-filtered,
+ * plus the total match count for pagination. Ordering matches the old PHP
+ * sort: effective publish time descending, insertion order breaking ties.
+ *
+ * @return array{0: array, 1: int} [cards, total]
+ */
+function publishedCardPage(string $tag, int $limit, int $offset): array
+{
+  $where = "status = 'published'";
+  $params = [];
+  if ($tag !== '') {
+    $where .= " AND EXISTS (SELECT 1 FROM json_each(
+                   CASE WHEN json_valid(tags) AND json_type(tags) = 'array'
+                        THEN tags ELSE '[]' END) je
+                 WHERE je.value = ?)";
+    $params[] = $tag;
+  }
+  $db = getDb();
+  $count = $db->prepare("SELECT COUNT(*) FROM posts WHERE {$where}");
+  $count->execute($params);
+  $total = (int) $count->fetchColumn();
+
+  $stmt = $db->prepare(
+    'SELECT ' . postCardColumns() . " FROM posts WHERE {$where}"
+    . ' ORDER BY ' . publishedAtSql() . ' DESC, rowid ASC LIMIT ? OFFSET ?'
+  );
+  foreach ($params as $i => $value) {
+    $stmt->bindValue($i + 1, $value);
+  }
+  bindLimitOffset($stmt, $limit, $offset, count($params) + 1);
+  $stmt->execute();
+  return [array_map('postToCard', $stmt->fetchAll()), $total];
+}
+
+/**
+ * One page of published search-result cards plus the total match count.
+ * Ranked by FTS5 bm25 (title, slug, tags, keywords, excerpt, body);
+ * queries shorter than 3 chars cannot match a trigram index and fall
+ * back to a title LIKE, as before.
+ *
+ * @return array{0: array, 1: int} [cards, total]
+ */
+function searchPublishedCardPage(string $q, int $limit, int $offset): array
+{
+  $q = jsTrim(cappedSearchQuery($q));
   if ($q === '') {
-    return [];
+    return [[], 0];
   }
   $db = getDb();
   $expr = ftsMatchExpr($q);
   if (mb_strlen($q) < 3 || $expr === null) {
+    $where = "status = 'published' AND title LIKE ?";
+    $count = $db->prepare("SELECT COUNT(*) FROM posts WHERE {$where}");
+    $count->execute(['%' . $q . '%']);
+    $total = (int) $count->fetchColumn();
+
     $stmt = $db->prepare(
-      "SELECT * FROM posts WHERE status = 'published' AND title LIKE ?
-             ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC"
+      'SELECT ' . postCardColumns() . " FROM posts WHERE {$where}"
+      . " ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC, rowid ASC"
+      . ' LIMIT ? OFFSET ?'
     );
-    $stmt->execute(['%' . $q . '%']);
-    return array_map('postToView', array_map('rowToPost', $stmt->fetchAll()));
+    $stmt->bindValue(1, '%' . $q . '%');
+    bindLimitOffset($stmt, $limit, $offset, 2);
+    $stmt->execute();
+    return [array_map('postToCard', $stmt->fetchAll()), $total];
   }
+
+  $from = "FROM posts_fts JOIN posts p ON p.rowid = posts_fts.rowid
+            WHERE posts_fts MATCH ? AND p.status = 'published'";
+  $count = $db->prepare("SELECT COUNT(*) {$from}");
+  $count->execute([$expr]);
+  $total = (int) $count->fetchColumn();
+
   $stmt = $db->prepare(
-    "SELECT p.* FROM posts_fts JOIN posts p ON p.rowid = posts_fts.rowid
-         WHERE posts_fts MATCH ? AND p.status = 'published'
-         ORDER BY bm25(posts_fts, 10.0, 6.0, 8.0, 7.0, 4.0, 1.0)"
+    'SELECT ' . postCardColumns('p.') . " {$from}"
+    . ' ORDER BY bm25(posts_fts, 10.0, 6.0, 8.0, 7.0, 4.0, 1.0), p.rowid ASC'
+    . ' LIMIT ? OFFSET ?'
   );
-  $stmt->execute([$expr]);
-  return array_map('postToView', array_map('rowToPost', $stmt->fetchAll()));
+  $stmt->bindValue(1, $expr);
+  bindLimitOffset($stmt, $limit, $offset, 2);
+  $stmt->execute();
+  return [array_map('postToCard', $stmt->fetchAll()), $total];
+}
+
+/**
+ * The 20 newest published posts for the RSS feed, feed columns only.
+ * Excerpt is generated from the body of these 20 rows, as before;
+ * no markdown is rendered for the feed.
+ */
+function publishedFeedPosts(): array
+{
+  $rows = getDb()->query(
+    "SELECT slug, title, body, meta_description, created_at, updated_at, published_at
+       FROM posts WHERE status = 'published'
+      ORDER BY " . publishedAtSql() . ' DESC, rowid ASC LIMIT 20'
+  )->fetchAll();
+  return array_map(function (array $row): array {
+    $created = jsTruthy($row['created_at']) ? $row['created_at'] : isoNow();
+    return [
+      'slug' => $row['slug'],
+      'title' => $row['title'],
+      'excerpt' => generateExcerpt($row['body'], 200),
+      'meta_description' => $row['meta_description'],
+      'created_at' => $created,
+      'updated_at' => $row['updated_at'],
+      'published_at' => jsTruthy($row['published_at']) ? $row['published_at'] : $created,
+    ];
+  }, $rows);
+}
+
+/**
+ * Newer/older published neighbours of a published post (slug/title only),
+ * for post-page prev/next navigation. Drafts are excluded in SQL, so a
+ * newer draft neither appears nor displaces the real neighbour.
+ *
+ * @return array{0: ?array, 1: ?array} [prevPost (newer), nextPost (older)]
+ */
+function publishedNeighbors(string $slug): array
+{
+  $db = getDb();
+  $eff = publishedAtSql('p.');
+  $curEff = '(SELECT ' . publishedAtSql('c.') . ' FROM posts c WHERE c.slug = ?)';
+  $curRowid = '(SELECT c.rowid FROM posts c WHERE c.slug = ?)';
+
+  $prev = $db->prepare(
+    "SELECT p.slug, p.title FROM posts p
+      WHERE p.status = 'published'
+        AND ({$eff} > {$curEff} OR ({$eff} = {$curEff} AND p.rowid < {$curRowid}))
+      ORDER BY {$eff} ASC, p.rowid DESC LIMIT 1"
+  );
+  $prev->execute([$slug, $slug, $slug]);
+  $prevPost = $prev->fetch() ?: null;
+
+  $next = $db->prepare(
+    "SELECT p.slug, p.title FROM posts p
+      WHERE p.status = 'published'
+        AND ({$eff} < {$curEff} OR ({$eff} = {$curEff} AND p.rowid > {$curRowid}))
+      ORDER BY {$eff} DESC, p.rowid ASC LIMIT 1"
+  );
+  $next->execute([$slug, $slug, $slug]);
+  $nextPost = $next->fetch() ?: null;
+
+  return [$prevPost, $nextPost];
 }
 
 function postToView(array $p): array
@@ -6175,39 +6380,16 @@ function postToView(array $p): array
   return $json;
 }
 
-/** Published posts sorted newest first, plus the sorted tag list. */
-function publishedPostsAndTags(): array
-{
-  $published = array_values(array_filter(
-    array_map('postToView', dbAllPosts()),
-    fn(array $p): bool => $p['status'] === 'published'
-  ));
-  usort($published, fn($a, $b) => strtotime($b['published_at']) <=> strtotime($a['published_at']));
-  $tags = [];
-  foreach ($published as $p) {
-    foreach ($p['tags'] as $t) {
-      $tags[$t] = true;
-    }
-  }
-  $tags = array_keys($tags);
-  sort($tags);
-  return [$published, $tags];
-}
-
 function serveHome(array $m): never
 {
   $tag = is_string($_GET['tag'] ?? null) ? $_GET['tag'] : '';
-  $pageNum = max(1, (int) ($_GET['page'] ?? 0) ?: 1);
+  $pageNum = publicPageParam();
   $limit = 10;
   $skip = ($pageNum - 1) * $limit;
 
-  [$published, $tags] = publishedPostsAndTags();
-  $filtered = $tag !== ''
-    ? array_values(array_filter($published, fn(array $p): bool => in_array($tag, $p['tags'], true)))
-    : $published;
-
-  $totalPages = (int) ceil(count($filtered) / $limit);
-  $posts = array_slice($filtered, $skip, $limit);
+  [$posts, $total] = publishedCardPage($tag, $limit, $skip);
+  $tags = publishedTags();
+  $totalPages = (int) ceil($total / $limit);
   $settings = webSettings();
 
   renderPage([
@@ -6228,16 +6410,14 @@ function serveHome(array $m): never
 
 function serveSearch(array $m): never
 {
-  $q = is_string($_GET['q'] ?? null) ? $_GET['q'] : '';
-  $pageNum = max(1, (int) ($_GET['page'] ?? 0) ?: 1);
+  $q = cappedSearchQuery(is_string($_GET['q'] ?? null) ? $_GET['q'] : '');
+  $pageNum = publicPageParam();
   $limit = 10;
   $skip = ($pageNum - 1) * $limit;
 
-  [, $tags] = publishedPostsAndTags();
-  $results = searchPublishedPosts($q);
-
-  $totalPages = (int) ceil(count($results) / $limit);
-  $posts = array_slice($results, $skip, $limit);
+  [$posts, $total] = searchPublishedCardPage($q, $limit, $skip);
+  $tags = publishedTags();
+  $totalPages = (int) ceil($total / $limit);
   $settings = webSettings();
 
   renderPage([
@@ -6260,18 +6440,13 @@ function servePost(array $m): never
   $slug = urldecode($m[1]);
   $settingsRow = settingsFetch();
   $isAuthenticated = isWebAuthenticated($settingsRow);
-  $all = dbAllPosts();
 
-  $post = null;
-  foreach ($all as $p) {
-    if ($p['slug'] !== $slug) {
-      continue;
-    }
-    if ($p['status'] === 'published' || ($p['status'] === 'draft' && $isAuthenticated)) {
-      $post = $p;
-      break;
-    }
-  }
+  $found = dbFindPostBySlug($slug);
+  $post = ($found !== null
+    && ($found['status'] === 'published'
+      || ($found['status'] === 'draft' && $isAuthenticated)))
+    ? $found
+    : null;
 
   $settings = webSettings();
   if ($post === null) {
@@ -6284,21 +6459,10 @@ function servePost(array $m): never
 
   $previewMode = $post['status'] === 'draft' && $isAuthenticated;
 
-  $sorted = array_values(array_filter(
-    array_map('postToView', $all),
-    fn(array $p): bool => $p['status'] === 'published'
-  ));
-  usort($sorted, fn($a, $b) => strtotime($b['published_at']) <=> strtotime($a['published_at']));
-
-  $index = null;
-  foreach ($sorted as $i => $p) {
-    if ($p['slug'] === $post['slug']) {
-      $index = $i;
-      break;
-    }
-  }
-  $prevPost = ($index !== null && $index > 0) ? $sorted[$index - 1] : null;
-  $nextPost = ($index !== null && $index < count($sorted) - 1) ? $sorted[$index + 1] : null;
+  // Only the requested post is rendered; neighbours come from SQL.
+  [$prevPost, $nextPost] = $post['status'] === 'published'
+    ? publishedNeighbors($post['slug'])
+    : [null, null];
 
   $postView = postToView($post);
   $postView['bodyHtml'] = renderGistsInHtml($postView['bodyHtml']);
@@ -7109,21 +7273,27 @@ function validatePostInput(array $data, bool $isUpdate = false): array
 
 function apiListPosts(array $m): never
 {
-  $posts = [];
-  foreach (dbAllPosts() as $post) {
-    if ($post['status'] === 'published') {
-      $posts[] = postToApiJson($post);
-    }
-  }
-  usort($posts, fn($a, $b) => strtotime($b['published_at']) <=> strtotime($a['published_at']));
-
-  $page = max(1, (int) ($_GET['page'] ?? 0) ?: 1);
+  $page = publicPageParam();
   $limit = min(max(1, (int) ($_GET['limit'] ?? 0) ?: PAGE_SIZE), 100);
   $start = ($page - 1) * $limit;
-  $total = count($posts);
+
+  // Published-only page in SQL: drafts and off-page posts are never
+  // loaded, and markdown (bodyHtml) is rendered only for this page.
+  $db = getDb();
+  $total = (int) $db->query(
+    "SELECT COUNT(*) FROM posts WHERE status = 'published'"
+  )->fetchColumn();
+
+  $stmt = $db->prepare(
+    "SELECT * FROM posts WHERE status = 'published'
+      ORDER BY " . publishedAtSql() . ' DESC, rowid ASC LIMIT ? OFFSET ?'
+  );
+  bindLimitOffset($stmt, $limit, $start, 1);
+  $stmt->execute();
+  $posts = array_map('postToApiJson', array_map('rowToPost', $stmt->fetchAll()));
 
   jsonResponse([
-    'posts' => array_slice($posts, $start, $limit),
+    'posts' => $posts,
     'pagination' => [
       'page' => $page,
       'limit' => $limit,
