@@ -1043,6 +1043,43 @@ assertContains('<guid isPermaLink="true">http://localhost:8091/post/published-po
 assertContains('GMT</pubDate>', $r['body'], 'feed pubDate is an RFC 1123 GMT date');
 assertNotContains('/post/test-post', $r['body'], 'feed excludes drafts');
 
+// A post body containing a CDATA terminator must not break out of the
+// item description or inject markup; XML-invalid controls are stripped.
+req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => [
+    'title' => 'RSS Breakout',
+    'body' => "]]><svg onload=alert(1)>\x01\x0b tail",
+    'status' => 'published',
+]]);
+$r = req('GET', '/feed.xml');
+assertNotContains('<svg', $r['body'], 'feed does not inject markup from a ]]> post body');
+assertNotContains(']]>', $r['body'], 'feed contains no CDATA terminator from post content');
+assertContains('&lt;svg', $r['body'], 'feed escapes the breakout attempt as text');
+assertNotContains("\x01", $r['body'], 'feed strips XML-invalid control characters');
+assertTrue(simplexml_load_string($r['body']) !== false, 'feed with a ]]> post body is well-formed XML');
+req('PUT', '/api/posts/rss-breakout', ['headers' => ['X-Auth-Token' => $token], 'json' => ['status' => 'draft']]);
+
+// A spoofed/malformed Host must not be reflected into feed links; the
+// feed falls back to relative links instead of poisoning its cache.
+$r = req('GET', '/feed.xml', ['headers' => ['Host' => 'evil.example"><svg onload=alert(1)>']]);
+assertSame(200, $r['status'], 'feed with a spoofed Host still returns 200');
+assertNotContains('evil.example', $r['body'], 'spoofed Host is not reflected in the feed');
+assertNotContains('<svg', $r['body'], 'spoofed Host cannot inject markup into the feed');
+assertContains('<link>/</link>', $r['body'], 'feed channel link falls back to relative on a bad Host');
+assertContains('<link>/post/published-post</link>', $r['body'], 'feed item links fall back to relative on a bad Host');
+assertTrue(simplexml_load_string($r['body']) !== false, 'feed with a spoofed Host is well-formed XML');
+
+// Unit: host allowlist and XML escaping.
+assertSame('example.com:8080', validatedHost('Example.COM:8080'), 'validatedHost accepts a hostname with port');
+assertSame('127.0.0.1:8091', validatedHost('127.0.0.1:8091'), 'validatedHost accepts IPv4 with port');
+assertSame('[::1]:8080', validatedHost('[::1]:8080'), 'validatedHost accepts bracketed IPv6 with port');
+assertSame(null, validatedHost('evil.example/path'), 'validatedHost rejects a path');
+assertSame(null, validatedHost('user@evil.example'), 'validatedHost rejects userinfo');
+assertSame(null, validatedHost('evil.example:99999'), 'validatedHost rejects an out-of-range port');
+assertSame(null, validatedHost('999.1.1.1'), 'validatedHost rejects a bogus IPv4 address');
+assertSame(null, validatedHost('evil example'), 'validatedHost rejects whitespace');
+assertSame(']]&gt;&lt;svg&gt;', escapeXml(']]><svg>'), 'escapeXml escapes a CDATA terminator');
+assertSame('ab', escapeXml("a\x01\x0bb"), 'escapeXml strips XML-invalid controls');
+
 req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Renamed Blog', 'description' => 'Desc']]);
 
 // ─── OG IMAGES ────────────────────────────────────────────
