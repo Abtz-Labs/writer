@@ -239,6 +239,101 @@ function generateToken(int $bytes = 32): string
   return bin2hex(random_bytes($bytes));
 }
 
+/**
+ * Auth tokens are stored only as `sha256:<hex>` of the raw token. The
+ * prefix distinguishes a hash from a legacy plaintext token (both are
+ * otherwise 64 hex chars), so pre-fix rows keep working and are upgraded
+ * opportunistically on the next successful authentication. The raw token
+ * is shown exactly once, at onboarding/rotation.
+ */
+function authTokenHash(string $rawToken): string
+{
+  return 'sha256:' . hash('sha256', $rawToken);
+}
+
+function isHashedAuthToken(string $stored): bool
+{
+  return preg_match('/^sha256:[a-f0-9]{64}$/', $stored) === 1;
+}
+
+/** Session "version" for a settings row: the stored hash, or the hash a legacy plaintext row will upgrade to. */
+function storedAuthTokenHash(array $settings): string
+{
+  $stored = (string) ($settings['auth_token'] ?? '');
+  if ($stored === '') {
+    return '';
+  }
+  return isHashedAuthToken($stored) ? $stored : authTokenHash($stored);
+}
+
+/** Rewrite a legacy plaintext auth_token as its hash (compare-and-swap on the old value). */
+function upgradeLegacyAuthToken(array &$settings): void
+{
+  $stored = (string) ($settings['auth_token'] ?? '');
+  if ($stored === '' || isHashedAuthToken($stored)) {
+    return;
+  }
+  $hash = authTokenHash($stored);
+  $stmt = getDb()->prepare("UPDATE settings SET auth_token = ? WHERE id = 'settings' AND auth_token = ?");
+  $stmt->execute([$hash, $stored]);
+  if ($stmt->rowCount() > 0) {
+    $settings['auth_token'] = $hash;
+    return;
+  }
+  // Lost a race: adopt the winner's value only if it is this token's hash.
+  $fresh = settingsFetch();
+  if ($fresh !== null && (string) ($fresh['auth_token'] ?? '') === $hash) {
+    $settings['auth_token'] = $hash;
+  }
+}
+
+/** Verify a presented raw token; a matching legacy plaintext row is upgraded in place. */
+function verifyAuthToken(string $presented, array &$settings): bool
+{
+  $stored = (string) ($settings['auth_token'] ?? '');
+  if ($presented === '' || $stored === '') {
+    return false;
+  }
+  if (isHashedAuthToken($stored)) {
+    return hash_equals($stored, authTokenHash($presented));
+  }
+  if (!hash_equals($stored, $presented)) {
+    return false;
+  }
+  upgradeLegacyAuthToken($settings);
+  return true;
+}
+
+/**
+ * Settings row for a valid web session, or null. The session stores only
+ * the token hash (a version: rotating the token invalidates sessions);
+ * legacy sessions carrying the raw token are migrated on first use.
+ */
+function sessionAuthSettings(?array $settings = null): ?array
+{
+  $settings ??= settingsFetch();
+  if ($settings === null) {
+    return null;
+  }
+  $version = storedAuthTokenHash($settings);
+  if ($version === '') {
+    return null;
+  }
+  $sessionHash = $_SESSION['authTokenHash'] ?? '';
+  if (is_string($sessionHash) && $sessionHash !== '' && hash_equals($version, $sessionHash)) {
+    upgradeLegacyAuthToken($settings);
+    unset($_SESSION['authToken']);
+    return $settings;
+  }
+  $legacy = $_SESSION['authToken'] ?? '';
+  if (is_string($legacy) && $legacy !== '' && verifyAuthToken($legacy, $settings)) {
+    $_SESSION['authTokenHash'] = storedAuthTokenHash($settings);
+    unset($_SESSION['authToken']);
+    return $settings;
+  }
+  return null;
+}
+
 /** Hash a new password with bcrypt (native, fast, self-salting). */
 function hashPasswordSecret(string $password): string
 {
@@ -5227,7 +5322,7 @@ function viewPanelNav(string $active, bool $separator): string
 }
 
 /** Tiptap/Turndown editor module (CDN) driving the panel form. */
-function viewPanelScript(string $token): string
+function viewPanelScript(string $csrf): string
 {
   $script = <<<'WR_PANEL_JS'
 <script type="module">
@@ -5243,7 +5338,7 @@ import TableHeader from 'https://esm.sh/@tiptap/extension-table-header@2.11.7';
 import TurndownService from 'https://esm.sh/turndown@7.2.4';
 import { gfm } from 'https://esm.sh/turndown-plugin-gfm@1.0.2';
 
-const authToken = __AUTH_TOKEN__;
+const csrfToken = __CSRF_TOKEN__;
 const turndown = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
 turndown.use(gfm);
 
@@ -5303,7 +5398,7 @@ window.showCreateForm = function() {
 window.editPost = function(slug) {
   fetch('/api/posts/' + slug, {
     credentials: 'same-origin',
-    headers: { 'X-Auth-Token': authToken }
+    headers: { 'X-CSRF-Token': csrfToken }
   })
   .then(res => res.json())
   .then(post => {
@@ -5362,14 +5457,16 @@ window.editImage = function(img) {
 window.deletePost = function(slug) {
   fetch('/api/posts/' + slug, {
     method: 'DELETE',
-    headers: { 'X-Auth-Token': authToken }
+    credentials: 'same-origin',
+    headers: { 'X-CSRF-Token': csrfToken }
   })
   .then(res => res.json())
   .then(data => {
     if (data.confirmation_required && data.confirmation_url) {
       return fetch(data.confirmation_url, {
         method: 'POST',
-        headers: { 'X-Auth-Token': authToken }
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfToken }
       }).then(r => r.json());
     }
     return data;
@@ -5449,7 +5546,7 @@ document.getElementById('postForm').addEventListener('submit', async (e) => {
       credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
-        'X-Auth-Token': authToken
+        'X-CSRF-Token': csrfToken
       },
       body: JSON.stringify(formData)
     });
@@ -5467,7 +5564,7 @@ document.getElementById('postForm').addEventListener('submit', async (e) => {
 });
 </script>
 WR_PANEL_JS;
-  return str_replace('__AUTH_TOKEN__', json_encode($token, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), $script);
+  return str_replace('__CSRF_TOKEN__', json_encode($csrf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), $script);
 }
 
 function viewPanel(array $d): string
@@ -5549,11 +5646,11 @@ function viewPanel(array $d): string
     . '<button type="submit" class="button is-primary">Save</button></div>'
     . '</form></div></div></div>';
 
-  return $out . viewPanelScript((string) $d['token']);
+  return $out . viewPanelScript(csrfToken());
 }
 
 /** Settings module: serializes the six settings forms onto the API. */
-function viewSettingsScript(string $token): string
+function viewSettingsScript(string $csrf): string
 {
   $script = <<<'WR_SETTINGS_JS'
 <script>
@@ -5571,9 +5668,10 @@ function viewSettingsScript(string $token): string
             try {
                 const res = await fetch("/api/settings", {
                     method: "PUT",
+                    credentials: "same-origin",
                     headers: {
                         "Content-Type": "application/json",
-                        "X-Auth-Token": __AUTH_TOKEN__,
+                        "X-CSRF-Token": __CSRF_TOKEN__,
                     },
                     body: JSON.stringify(formData),
                 });
@@ -5603,14 +5701,16 @@ function viewSettingsScript(string $token): string
                             "/api/settings/rotate-token",
                             {
                                 method: "POST",
-                                headers: { "X-Auth-Token": __AUTH_TOKEN__ },
+                                credentials: "same-origin",
+                                headers: { "X-CSRF-Token": __CSRF_TOKEN__ },
                             },
                         );
                         const data = await res.json();
                         if (data.confirmation_required && data.confirmation_url) {
                             const confirmRes = await fetch(data.confirmation_url, {
                                 method: "POST",
-                                headers: { "X-Auth-Token": __AUTH_TOKEN__ },
+                                credentials: "same-origin",
+                                headers: { "X-CSRF-Token": __CSRF_TOKEN__ },
                             });
                             const confirmData = await confirmRes.json();
                             if (confirmData.auth_token) {
@@ -5669,9 +5769,10 @@ function viewSettingsScript(string $token): string
                     "/api/settings/credentials",
                     {
                         method: "PUT",
+                        credentials: "same-origin",
                         headers: {
                             "Content-Type": "application/json",
-                            "X-Auth-Token": __AUTH_TOKEN__,
+                            "X-CSRF-Token": __CSRF_TOKEN__,
                         },
                         body: JSON.stringify(formData),
                     },
@@ -5704,9 +5805,10 @@ function viewSettingsScript(string $token): string
             try {
                 const res = await fetch("/api/settings", {
                     method: "PUT",
+                    credentials: "same-origin",
                     headers: {
                         "Content-Type": "application/json",
-                        "X-Auth-Token": __AUTH_TOKEN__,
+                        "X-CSRF-Token": __CSRF_TOKEN__,
                     },
                     body: JSON.stringify(formData),
                 });
@@ -5731,9 +5833,10 @@ function viewSettingsScript(string $token): string
             try {
                 const res = await fetch("/api/settings", {
                     method: "PUT",
+                    credentials: "same-origin",
                     headers: {
                         "Content-Type": "application/json",
-                        "X-Auth-Token": __AUTH_TOKEN__,
+                        "X-CSRF-Token": __CSRF_TOKEN__,
                     },
                     body: JSON.stringify(formData),
                 });
@@ -5749,7 +5852,7 @@ function viewSettingsScript(string $token): string
         });
 </script>
 WR_SETTINGS_JS;
-  return str_replace('__AUTH_TOKEN__', json_encode($token, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), $script);
+  return str_replace('__CSRF_TOKEN__', json_encode($csrf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), $script);
 }
 
 function viewSettings(array $d): string
@@ -5822,7 +5925,7 @@ function viewSettings(array $d): string
     . '<p>Your new auth token:</p><pre><code id="newTokenDisplay"></code></pre>'
     . '<p class="token-warning">Save this new token! You won\'t be able to see it again.</p>'
     . '<a href="/settings" class="button is-link is-outlined mt-3">Back to Settings</a></div>';
-  return $out . viewSettingsScript((string) $d['token']) . '</section></div></div>';
+  return $out . viewSettingsScript(csrfToken()) . '</section></div></div>';
 }
 
 function viewDocs(): string
@@ -6066,7 +6169,11 @@ function renderPage(array $d): never
       . '<meta name="twitter:image" content="' . h($base . '/og/site.png') . '" />';
   }
 
-  $customScripts = ($settings !== null && ($settings['custom_scripts'] ?? '') !== '') ? $settings['custom_scripts'] : '';
+  // Custom scripts never run on auth pages: an analytics script must not be
+  // able to read the CSRF token or act with the admin session.
+  $path = requestPath();
+  $isAuthPage = $path === '/panel' || $path === '/login' || str_starts_with($path, '/settings');
+  $customScripts = (!$isAuthPage && $settings !== null && ($settings['custom_scripts'] ?? '') !== '') ? $settings['custom_scripts'] : '';
 
   // A recovery key is rotated on use; show the new one once, right after login.
   $flash = '';
@@ -6079,6 +6186,9 @@ function renderPage(array $d): never
 
   http_response_code($d['status'] ?? 200);
   header('Content-Type: text/html; charset=utf-8');
+  if ($isAuthPage) {
+    header('Cache-Control: no-store');
+  }
   echo '<!DOCTYPE html><html lang="en"><head>'
     . '<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />'
     . '<title>' . h($title) . '</title>'
@@ -6110,18 +6220,16 @@ function requireWebAuth(): array
   if ($settings === null || (int) $settings['onboarding_complete'] !== 1) {
     redirect('/onboarding');
   }
-  $token = $_SESSION['authToken'] ?? '';
-  if ($token === '' || !hash_equals((string) $settings['auth_token'], $token)) {
+  $authed = sessionAuthSettings($settings);
+  if ($authed === null) {
     redirect('/login?redirect=' . rawurlencode($_SERVER['REQUEST_URI'] ?? '/'));
   }
-  return $settings;
+  return $authed;
 }
 
 function isWebAuthenticated(?array $settings = null): bool
 {
-  $settings ??= settingsFetch();
-  $token = $_SESSION['authToken'] ?? '';
-  return $settings !== null && $token !== '' && hash_equals((string) $settings['auth_token'], $token);
+  return sessionAuthSettings($settings) !== null;
 }
 
 /** FTS5 MATCH expression: AND of quoted per-word terms (trigram substring match). */
@@ -6369,7 +6477,7 @@ function serveLoginPost(array $m): never
 
   $isValid = false;
   if ($rawToken !== '') {
-    $isValid = hash_equals((string) $settingsRow['auth_token'], $rawToken);
+    $isValid = verifyAuthToken($rawToken, $settingsRow);
   } elseif ($rawUsername !== '' && $rawPassword !== '') {
     $passwordOk = verifyPasswordSecret($rawPassword, (string) $settingsRow['password_hash']);
     $recoveryOk = verifyRecoveryKey($rawPassword, (string) $settingsRow['recovery_key_hash']);
@@ -6389,8 +6497,10 @@ function serveLoginPost(array $m): never
 
   if ($isValid) {
     rateLimitClear('login', clientIp());
+    upgradeLegacyAuthToken($settingsRow);
     session_regenerate_id(true);
-    $_SESSION['authToken'] = $settingsRow['auth_token'];
+    $_SESSION['authTokenHash'] = storedAuthTokenHash($settingsRow);
+    unset($_SESSION['authToken']);
     redirect($redirectTo);
   }
 
@@ -6444,9 +6554,9 @@ function serveDocs(array $m): never
 
 function serveSettingsUpdate(array $m): never
 {
-  requireWebAuth();
+  $settingsRow = requireWebAuth();
   verifyCsrf();
-  applySettingsUpdate(getInput(), $_SESSION['authToken'] ?? '');
+  applySettingsUpdate(getInput(), $settingsRow);
   redirect('/settings');
 }
 
@@ -6499,7 +6609,6 @@ function servePanel(array $m): never
     'body' => viewPanel([
       'posts' => $posts,
       'query' => $q,
-      'token' => $_SESSION['authToken'] ?? '',
       'currentPage' => $pageNum,
       'totalPages' => $totalPages,
       'prevPage' => $pageNum > 1 ? $pageNum - 1 : null,
@@ -6516,7 +6625,6 @@ function serveSettings(array $m): never
     'settings' => $settings,
     'body' => viewSettings([
       'settings' => $settings,
-      'token' => $_SESSION['authToken'] ?? '',
       'error' => null,
     ]),
   ]);
@@ -6535,13 +6643,12 @@ function serveSettingsUpdateCredentials(array $m): never
       'settings' => $settings,
       'body' => viewSettings([
         'settings' => $settings,
-        'token' => $_SESSION['authToken'] ?? '',
         'error' => 'Passwords do not match',
       ]),
     ]);
   }
 
-  applyCredentialsUpdate($input, $_SESSION['authToken'] ?? '');
+  applyCredentialsUpdate($input, $settingsRow);
   redirect('/settings');
 }
 
@@ -6639,20 +6746,19 @@ function apiGetDocs(array $m): never
 function optionalAuthRow(): ?array
 {
   $token = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? null;
-  if (!is_string($token) || $token === '') {
-    return null;
+  if (is_string($token) && $token !== '') {
+    $settings = settingsFetch();
+    if ($settings === null || !verifyAuthToken($token, $settings)) {
+      return null;
+    }
+    return $settings;
   }
-  $settings = settingsFetch();
-  if ($settings === null || !hash_equals((string) $settings['auth_token'], $token)) {
-    return null;
-  }
-  return $settings;
+  // Same-origin panel fetches authenticate with the session cookie.
+  return sessionAuthSettings();
 }
 
 /**
- * Authenticate an explicit token (not the request header). Used by the
- * header-based route wrapper and by web-form handlers passing the session
- * token — no HTTP self-fetch.
+ * Authenticate an explicit raw token (not the request header).
  */
 function requireAuthRow(string $token): array
 {
@@ -6664,7 +6770,7 @@ function requireAuthRow(string $token): array
       'hint' => 'Visit /onboarding to set up your blog',
     ], 401);
   }
-  if ($token === '' || !hash_equals((string) $settings['auth_token'], $token)) {
+  if (!verifyAuthToken($token, $settings)) {
     jsonResponse(['error' => 'Unauthorized', 'message' => 'Invalid auth token'], 401);
   }
   return $settings;
@@ -6673,14 +6779,24 @@ function requireAuthRow(string $token): array
 function requireAuth(): array
 {
   $token = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? null;
-  if (!is_string($token) || $token === '') {
-    jsonResponse([
-      'error' => 'Unauthorized',
-      'message' => 'X-Auth-Token header is required',
-      'hint' => 'Visit /onboarding to generate an auth token',
-    ], 401);
+  if (is_string($token) && $token !== '') {
+    return requireAuthRow($token);
   }
-  return requireAuthRow($token);
+  // Browser panel/settings: session cookie, plus CSRF token on mutations
+  // (the raw auth token is never embedded in admin HTML).
+  $settings = sessionAuthSettings();
+  if ($settings !== null) {
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    if (!in_array($method, ['GET', 'HEAD', 'OPTIONS'], true)) {
+      verifyCsrf();
+    }
+    return $settings;
+  }
+  jsonResponse([
+    'error' => 'Unauthorized',
+    'message' => 'X-Auth-Token header is required',
+    'hint' => 'Visit /onboarding to generate an auth token',
+  ], 401);
 }
 
 // ============================================================================
@@ -6695,6 +6811,13 @@ function settingsFetch(): ?array
 
 function settingsSave(array $s): void
 {
+  // Invariant: only the hash is ever persisted. A caller holding a freshly
+  // generated (or legacy plaintext) raw token keeps it in memory only;
+  // hashing a legacy value preserves that token's validity.
+  $authToken = (string) ($s['auth_token'] ?? '');
+  if ($authToken !== '' && !isHashedAuthToken($authToken)) {
+    $authToken = authTokenHash($authToken);
+  }
   $stmt = getDb()->prepare(
     'INSERT OR REPLACE INTO settings
         (id, title, author, description, username, password_hash, recovery_key_hash,
@@ -6710,7 +6833,7 @@ function settingsSave(array $s): void
     $s['username'] ?? '',
     $s['password_hash'] ?? '',
     $s['recovery_key_hash'] ?? '',
-    $s['auth_token'] ?? '',
+    $authToken,
     $s['about'] ?? '',
     $s['custom_scripts'] ?? '',
     $s['csp_script_domains'] ?? '',
@@ -6730,7 +6853,6 @@ function settingsToJson(array $s): array
     'description' => $s['description'],
     'username' => $s['username'],
     'hasPassword' => ($s['password_hash'] ?? '') !== '',
-    'auth_token' => $s['auth_token'],
     'about' => $s['about'],
     'custom_scripts' => $s['custom_scripts'],
     'csp_script_domains' => $s['csp_script_domains'],
@@ -6788,6 +6910,7 @@ function apiOnboarding(array $input): never
   settingsSave($data);
   clearOGCache('site');
   jsonResponse(array_merge(settingsToJson($data), [
+    'auth_token' => $authToken,
     'message' => 'Blog configured successfully',
     'recovery_key' => $recoveryKey,
     'instructions' => [
@@ -6804,10 +6927,19 @@ function executeRotateToken(): array
   if ($settings === null) {
     jsonResponse(['error' => 'Not Found', 'message' => 'Blog not configured.'], 404);
   }
-  $settings['auth_token'] = generateToken(32);
+  $oldVersion = storedAuthTokenHash($settings);
+  $rawToken = generateToken(32);
+  $settings['auth_token'] = $rawToken;
   $settings['updated_at'] = isoNow();
-  settingsSave($settings);
-  return ['message' => 'Auth token rotated successfully', 'auth_token' => $settings['auth_token']];
+  settingsSave($settings); // persists only the hash
+  // Other sessions are invalidated by the version change; the session that
+  // performed the rotation (settings UI) stays signed in.
+  $sessionHash = $_SESSION['authTokenHash'] ?? '';
+  if ($oldVersion !== '' && is_string($sessionHash) && hash_equals($oldVersion, $sessionHash)) {
+    $_SESSION['authTokenHash'] = authTokenHash($rawToken);
+    unset($_SESSION['authToken']);
+  }
+  return ['message' => 'Auth token rotated successfully', 'auth_token' => $rawToken];
 }
 
 function apiRotateTokenRequest(array $m): never
@@ -6824,9 +6956,8 @@ function apiRotateTokenRequest(array $m): never
 }
 
 /** Apply a settings update; returns the saved row (shared by API + web form). */
-function applySettingsUpdate(array $input, string $authToken): array
+function applySettingsUpdate(array $input, array $settings): array
 {
-  $settings = requireAuthRow($authToken);
   $has = fn(string $k): bool => array_key_exists($k, $input);
   $updated = $settings;
   foreach (['title', 'author', 'description', 'about', 'custom_scripts', 'csp_script_domains', 'show_docs'] as $field) {
@@ -6844,14 +6975,13 @@ function applySettingsUpdate(array $input, string $authToken): array
   return $updated;
 }
 
-function apiUpdateSettings(array $input, string $authToken): never
+function apiUpdateSettings(array $input): never
 {
-  jsonResponse(settingsToJson(applySettingsUpdate($input, $authToken)));
+  jsonResponse(settingsToJson(applySettingsUpdate($input, requireAuth())));
 }
 
-function applyCredentialsUpdate(array $input, string $authToken): array
+function applyCredentialsUpdate(array $input, array $settings): array
 {
-  $settings = requireAuthRow($authToken);
   $username = $input['username'] ?? null;
   $updated = $settings;
   $updated['username'] = jsTruthy($username) ? $username : '';
@@ -6863,9 +6993,9 @@ function applyCredentialsUpdate(array $input, string $authToken): array
   return $updated;
 }
 
-function apiUpdateCredentials(array $input, string $authToken): never
+function apiUpdateCredentials(array $input): never
 {
-  $updated = applyCredentialsUpdate($input, $authToken);
+  $updated = applyCredentialsUpdate($input, requireAuth());
   jsonResponse([
     'username' => $updated['username'],
     'hasPassword' => $updated['password_hash'] !== '',
@@ -7311,10 +7441,10 @@ function dispatch(): never
     apiOnboarding(getInput());
   });
   route('PUT', '#^/api/settings$#', function (array $m) {
-    apiUpdateSettings(getInput(), (string) ($_SERVER['HTTP_X_AUTH_TOKEN'] ?? ''));
+    apiUpdateSettings(getInput());
   });
   route('PUT', '#^/api/settings/credentials$#', function (array $m) {
-    apiUpdateCredentials(getInput(), (string) ($_SERVER['HTTP_X_AUTH_TOKEN'] ?? ''));
+    apiUpdateCredentials(getInput());
   });
   route('POST', '#^/api/settings/rotate-token$#', function (array $m) {
     requireAuth();
