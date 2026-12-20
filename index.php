@@ -10,6 +10,34 @@
  * Tests:      php tests.php
  */
 
+// Never leak PHP errors/stack traces to clients; log them instead and
+// answer uncaught throwables with a generic 500. (Skipped in library/test
+// mode so the test runner keeps its own error reporting.)
+if (!defined('WRITER_TESTING') && php_sapi_name() !== 'cli') {
+  ini_set('display_errors', '0');
+  ini_set('display_startup_errors', '0');
+  ini_set('log_errors', '1');
+  set_exception_handler(function (Throwable $e): void {
+    error_log('Writer uncaught exception: ' . $e->getMessage());
+    if (!headers_sent()) {
+      [$status, $contentType, $body] = genericServerErrorResponse($_SERVER['REQUEST_URI'] ?? '/');
+      http_response_code($status);
+      header('Content-Type: ' . $contentType);
+      echo $body;
+    }
+  });
+}
+
+/** Generic 500 payload — deliberately contains no exception detail. */
+function genericServerErrorResponse(string $requestUri): array
+{
+  $path = parse_url($requestUri, PHP_URL_PATH) ?: '/';
+  if (str_starts_with($path, '/api')) {
+    return [500, 'application/json', json_encode(['error' => 'Internal Server Error', 'message' => 'An unexpected error occurred'])];
+  }
+  return [500, 'text/html; charset=UTF-8', '<!DOCTYPE html><title>500 Internal Server Error</title><h1>Internal Server Error</h1><p>An unexpected error occurred.</p>'];
+}
+
 // ============================================================================
 // CLI-SERVER GUARD
 // ============================================================================
@@ -201,10 +229,26 @@ function sendSecurityHeaders(?string $extraDomains = null): void
   );
 }
 
+/** Session ini hardening applied before session_start(). */
+function sessionIniSettings(): array
+{
+  return [
+    'session.use_strict_mode' => '1',
+    'session.use_only_cookies' => '1',
+    'session.use_cookies' => '1',
+    'session.use_trans_sid' => '0',
+    'session.cookie_httponly' => '1',
+    'session.gc_maxlifetime' => (string) SESSION_LIFETIME,
+  ];
+}
+
 function bootSession(): void
 {
   if (session_status() === PHP_SESSION_ACTIVE) {
     return;
+  }
+  foreach (sessionIniSettings() as $key => $value) {
+    ini_set($key, $value);
   }
   session_set_cookie_params([
     'lifetime' => SESSION_LIFETIME,
@@ -213,7 +257,6 @@ function bootSession(): void
     'samesite' => 'Strict',
     'secure' => isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
   ]);
-  ini_set('session.gc_maxlifetime', (string) SESSION_LIFETIME);
   session_name('session');
   session_start();
   if (empty($_SESSION['csrf_token'])) {
@@ -223,13 +266,27 @@ function bootSession(): void
 
 function csrfToken(): string
 {
-  return $_SESSION['csrf_token'] ?? '';
+  $token = $_SESSION['csrf_token'] ?? '';
+  return is_string($token) ? $token : '';
+}
+
+/** Rotate the CSRF token (e.g. on login, when privilege level changes). */
+function rotateCsrfToken(): string
+{
+  $_SESSION['csrf_token'] = bin2hex(random_bytes(16));
+  return $_SESSION['csrf_token'];
+}
+
+/** An empty expected or supplied token is never valid. */
+function csrfTokenValid(string $expected, mixed $supplied): bool
+{
+  return $expected !== '' && is_string($supplied) && $supplied !== '' && hash_equals($expected, $supplied);
 }
 
 function verifyCsrf(): void
 {
   $token = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? ($_POST['_csrf'] ?? '');
-  if (!is_string($token) || !hash_equals(csrfToken(), $token)) {
+  if (!csrfTokenValid(csrfToken(), $token)) {
     jsonResponse(['error' => 'Forbidden', 'message' => 'Invalid or missing CSRF token'], 403);
   }
 }
@@ -350,7 +407,8 @@ function getInput(): array
 {
   $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
   if (str_contains($contentType, 'application/json')) {
-    return json_decode(file_get_contents('php://input'), true) ?? [];
+    $decoded = json_decode(file_get_contents('php://input'), true);
+    return is_array($decoded) ? $decoded : [];
   }
   return $_POST;
 }
@@ -384,6 +442,80 @@ function redirect(string $path): never
   http_response_code(302);
   header('Location: ' . $path);
   exit;
+}
+
+/** Only same-site absolute paths may be used as a post-login redirect. */
+function safeRedirectPath(mixed $value): string
+{
+  if (!is_string($value)) {
+    return '/';
+  }
+  $path = trim($value);
+  if ($path === '' || $path[0] !== '/') {
+    return '/';
+  }
+  // Reject protocol-relative (//host), backslash tricks (/\host, which some
+  // browsers normalise to //host) and any whitespace/control character
+  // (header splitting), raw or percent-encoded.
+  $decoded = rawurldecode($path);
+  foreach ([$path, $decoded] as $candidate) {
+    if (str_starts_with($candidate, '//') || str_contains($candidate, '\\')
+      || preg_match('/[\x00-\x20\x7F]/', $candidate)) {
+      return '/';
+    }
+  }
+  return $path;
+}
+
+/** Escape LIKE wildcards so user input matches literally (ESCAPE '\'). */
+function escapeLike(string $value): string
+{
+  return strtr($value, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']);
+}
+
+/**
+ * Type/length validation for string fields. $caps maps field => max length
+ * (characters); $required fields must be present and non-empty after trim.
+ * Returns a list of error messages (empty = valid).
+ */
+function validateStringFields(array $input, array $caps, array $required = []): array
+{
+  $errors = [];
+  foreach ($caps as $field => $max) {
+    if (!array_key_exists($field, $input)) {
+      if (in_array($field, $required, true)) {
+        $errors[] = ucfirst($field) . ' is required';
+      }
+      continue;
+    }
+    $value = $input[$field];
+    if (!is_string($value)) {
+      $errors[] = ucfirst($field) . ' must be a string';
+      continue;
+    }
+    if (in_array($field, $required, true) && trim($value) === '') {
+      $errors[] = ucfirst($field) . ' is required';
+    }
+    if (mb_strlen($value) > $max) {
+      $errors[] = ucfirst($field) . " must not exceed {$max} characters";
+    }
+  }
+  return $errors;
+}
+
+/** Password policy for newly set passwords: 8..1024 characters. */
+function validateNewPassword(mixed $password): ?string
+{
+  if (!is_string($password)) {
+    return 'Password must be a string';
+  }
+  if (mb_strlen($password) < 8) {
+    return 'Password must be at least 8 characters';
+  }
+  if (mb_strlen($password) > 1024) {
+    return 'Password must not exceed 1024 characters';
+  }
+  return null;
 }
 
 function requestPath(): string
@@ -6150,10 +6282,10 @@ function searchPublishedPosts(string $q): array
   $expr = ftsMatchExpr($q);
   if (mb_strlen($q) < 3 || $expr === null) {
     $stmt = $db->prepare(
-      "SELECT * FROM posts WHERE status = 'published' AND title LIKE ?
+      "SELECT * FROM posts WHERE status = 'published' AND title LIKE ? ESCAPE '\\'
              ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC"
     );
-    $stmt->execute(['%' . $q . '%']);
+    $stmt->execute(['%' . escapeLike($q) . '%']);
     return array_map('postToView', array_map('rowToPost', $stmt->fetchAll()));
   }
   $stmt = $db->prepare(
@@ -6319,10 +6451,7 @@ function servePost(array $m): never
 
 function serveLoginGet(array $m): never
 {
-  $redirectTo = trim((string) ($_GET['redirect'] ?? '/'));
-  if ($redirectTo === '' || $redirectTo[0] !== '/' || str_starts_with($redirectTo, '//')) {
-    $redirectTo = '/';
-  }
+  $redirectTo = safeRedirectPath($_GET['redirect'] ?? '/');
   $settingsRow = settingsFetch();
   if ($settingsRow === null || (int) $settingsRow['onboarding_complete'] !== 1) {
     redirect('/onboarding');
@@ -6353,14 +6482,11 @@ function serveLoginPost(array $m): never
   }
   verifyCsrf();
 
-  $rawToken = isset($_POST['token']) ? trim((string) $_POST['token']) : '';
-  $rawUsername = isset($_POST['username']) ? trim((string) $_POST['username']) : '';
-  $rawPassword = isset($_POST['password']) ? (string) $_POST['password'] : '';
+  $rawToken = isset($_POST['token']) && is_string($_POST['token']) ? trim($_POST['token']) : '';
+  $rawUsername = isset($_POST['username']) && is_string($_POST['username']) ? trim($_POST['username']) : '';
+  $rawPassword = isset($_POST['password']) && is_string($_POST['password']) ? $_POST['password'] : '';
 
-  $redirectTo = trim((string) ($_POST['redirect'] ?? '/'));
-  if ($redirectTo === '' || $redirectTo[0] !== '/' || str_starts_with($redirectTo, '//')) {
-    $redirectTo = '/';
-  }
+  $redirectTo = safeRedirectPath($_POST['redirect'] ?? '/');
 
   $settingsRow = settingsFetch();
   if ($settingsRow === null) {
@@ -6390,6 +6516,7 @@ function serveLoginPost(array $m): never
   if ($isValid) {
     rateLimitClear('login', clientIp());
     session_regenerate_id(true);
+    rotateCsrfToken();
     $_SESSION['authToken'] = $settingsRow['auth_token'];
     redirect($redirectTo);
   }
@@ -6461,10 +6588,10 @@ function searchAllPosts(string $q): array
   $expr = ftsMatchExpr($q);
   if (mb_strlen($q) < 3 || $expr === null) {
     $stmt = $db->prepare(
-      "SELECT * FROM posts WHERE title LIKE ?
+      "SELECT * FROM posts WHERE title LIKE ? ESCAPE '\\'
              ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC"
     );
-    $stmt->execute(['%' . $q . '%']);
+    $stmt->execute(['%' . escapeLike($q) . '%']);
     return array_map('rowToPost', $stmt->fetchAll());
   }
   $stmt = $db->prepare(
@@ -6530,6 +6657,11 @@ function serveSettingsUpdateCredentials(array $m): never
   $settings = settingsToJson($settingsRow);
 
   $password = $input['password'] ?? '';
+  if ((isset($input['password']) && !is_string($input['password']))
+    || (isset($input['confirmPassword']) && !is_string($input['confirmPassword']))
+    || (isset($input['username']) && !is_string($input['username']))) {
+    jsonResponse(['error' => 'Validation Error', 'message' => 'Username and password must be strings'], 400);
+  }
   if (jsTruthy($password) && $password !== ($input['confirmPassword'] ?? '')) {
     renderPage([
       'settings' => $settings,
@@ -6758,14 +6890,33 @@ function apiGetSettings(array $m): never
 function apiOnboarding(array $input): never
 {
   $title = $input['title'] ?? null;
-  if (!jsTruthy($title)) {
+  if (!is_string($title) || trim($title) === '') {
     jsonResponse(['error' => 'Validation Error', 'message' => 'Blog title is required'], 400);
   }
   $existing = settingsFetch();
   if ($existing !== null && (int) $existing['onboarding_complete'] === 1) {
     jsonResponse(['error' => 'Conflict', 'message' => 'Blog is already configured. Use PUT to update.'], 400);
   }
-  $password = $input['password'] ?? '';
+  $errors = validateStringFields($input, [
+    'title' => 200, 'author' => 200, 'description' => 2000,
+    'custom_scripts' => 50000, 'username' => 100,
+  ], ['title', 'username']);
+  $passwordError = validateNewPassword($input['password'] ?? null);
+  if ($passwordError !== null) {
+    $errors[] = $passwordError === 'Password must be a string' && !array_key_exists('password', $input)
+      ? 'Password is required' : $passwordError;
+  }
+  if (array_key_exists('confirmPassword', $input)) {
+    if (!is_string($input['confirmPassword'])) {
+      $errors[] = 'ConfirmPassword must be a string';
+    } elseif (is_string($input['password'] ?? null) && $input['confirmPassword'] !== $input['password']) {
+      $errors[] = 'Passwords do not match';
+    }
+  }
+  if ($errors) {
+    jsonResponse(['error' => 'Validation Error', 'message' => implode('; ', $errors)], 400);
+  }
+  $password = $input['password'];
   $authToken = generateToken(32);
   $recoveryKey = generateRecoveryKey();
   $data = [
@@ -6774,8 +6925,8 @@ function apiOnboarding(array $input): never
     'author' => $input['author'] ?? '',
     'description' => $input['description'] ?? '',
     'custom_scripts' => $input['custom_scripts'] ?? '',
-    'username' => $input['username'] ?? '',
-    'password_hash' => jsTruthy($password) ? hashPasswordSecret((string) $password) : '',
+    'username' => trim($input['username']),
+    'password_hash' => hashPasswordSecret($password),
     'recovery_key_hash' => hashRecoveryKey($recoveryKey),
     'auth_token' => $authToken,
     'about' => $existing['about'] ?? '',
@@ -6827,6 +6978,19 @@ function apiRotateTokenRequest(array $m): never
 function applySettingsUpdate(array $input, string $authToken): array
 {
   $settings = requireAuthRow($authToken);
+  $errors = validateStringFields($input, [
+    'title' => 200, 'author' => 200, 'description' => 2000, 'about' => 10000,
+    'custom_scripts' => 50000, 'csp_script_domains' => 2000,
+  ]);
+  if (array_key_exists('show_docs', $input)
+    && !is_bool($input['show_docs'])
+    && !(is_string($input['show_docs']) && mb_strlen($input['show_docs']) <= 10)
+    && !is_int($input['show_docs'])) {
+    $errors[] = 'Show_docs must be a boolean';
+  }
+  if ($errors) {
+    jsonResponse(['error' => 'Validation Error', 'message' => implode('; ', $errors)], 400);
+  }
   $has = fn(string $k): bool => array_key_exists($k, $input);
   $updated = $settings;
   foreach (['title', 'author', 'description', 'about', 'custom_scripts', 'csp_script_domains', 'show_docs'] as $field) {
@@ -6852,11 +7016,27 @@ function apiUpdateSettings(array $input, string $authToken): never
 function applyCredentialsUpdate(array $input, string $authToken): array
 {
   $settings = requireAuthRow($authToken);
-  $username = $input['username'] ?? null;
+  $errors = validateStringFields($input, ['username' => 100]);
+  if (array_key_exists('password', $input) && $input['password'] !== '') {
+    $passwordError = validateNewPassword($input['password']);
+    if ($passwordError !== null) {
+      $errors[] = $passwordError;
+    }
+  }
+  if (array_key_exists('confirmPassword', $input) && !is_string($input['confirmPassword'])) {
+    $errors[] = 'ConfirmPassword must be a string';
+  }
+  if ($errors) {
+    jsonResponse(['error' => 'Validation Error', 'message' => implode('; ', $errors)], 400);
+  }
   $updated = $settings;
-  $updated['username'] = jsTruthy($username) ? $username : '';
-  if (jsTruthy($input['password'] ?? null)) {
-    $updated['password_hash'] = hashPasswordSecret((string) $input['password']);
+  // A missing (or blank) username leaves the current one unchanged — a
+  // password-only update must not wipe the login name.
+  if (isset($input['username']) && trim($input['username']) !== '') {
+    $updated['username'] = trim($input['username']);
+  }
+  if (isset($input['password']) && $input['password'] !== '') {
+    $updated['password_hash'] = hashPasswordSecret($input['password']);
   }
   $updated['updated_at'] = isoNow();
   settingsSave($updated);
