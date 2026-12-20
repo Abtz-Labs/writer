@@ -1101,6 +1101,82 @@ assertSame(null, extractGistId('https://example.com/nope.js'), 'returns null for
 assertSame('<p>hi</p>', renderGistsInHtml('<p>hi</p>'), 'html without gists is returned unchanged');
 assertContains('Unable to load gist', renderGistError('abc123def456'), 'the gist error block offers a fallback');
 
+// Gist fetch hardening (finding 9): pure validators/caps, no network.
+assertTrue(gistApiUrlAllowed('https://api.github.com/gists/abc123'), 'gist API URL on api.github.com is allowed');
+assertSame(false, gistApiUrlAllowed('http://api.github.com/gists/abc123'), 'plain-http gist API URL is rejected');
+assertSame(false, gistApiUrlAllowed('https://api.github.com.evil.example/gists/abc123'), 'lookalike gist API host is rejected');
+assertSame(false, gistApiUrlAllowed('https://evil.example/gists/abc123'), 'foreign gist API host is rejected');
+assertSame(false, gistApiUrlAllowed('https://api.github.com@evil.example/gists/abc123'), 'userinfo-spoofed gist API URL is rejected');
+assertSame(false, gistApiUrlAllowed('https://api.github.com:8443/gists/abc123'), 'non-standard gist API port is rejected');
+assertSame('https://api.github.com/gists/abc123', gistRedirectTarget('https://api.github.com/gists/abc123', '/gists/abc123'), 'relative gist redirect stays on api.github.com');
+assertSame('https://api.github.com/gists/def456', gistRedirectTarget('https://api.github.com/gists/abc123', 'https://api.github.com/gists/def456'), 'same-host gist redirect is followed');
+assertSame(null, gistRedirectTarget('https://api.github.com/gists/abc123', 'https://evil.example/steal'), 'cross-host gist redirect is refused');
+assertSame(null, gistRedirectTarget('https://api.github.com/gists/abc123', '//evil.example/steal'), 'protocol-relative gist redirect is refused');
+assertSame(null, gistRedirectTarget('https://api.github.com/gists/abc123', 'http://api.github.com/gists/abc123'), 'downgrade gist redirect is refused');
+assertSame(null, gistRedirectTarget('https://api.github.com/gists/abc123', null), 'missing gist redirect target is refused');
+assertSame(null, httpGetJson('https://evil.example/gists/abc123', 0.1), 'gist fetch refuses a non-api.github.com URL without network');
+
+assertSame('language-php', gistLanguageClass('PHP'), 'known gist language maps to its hljs class');
+assertSame('language-cpp', gistLanguageClass('C++'), 'C++ gist language maps to the cpp hljs class');
+assertSame('language-bash', gistLanguageClass('Shell'), 'Shell gist language maps to the bash hljs class');
+assertSame('', gistLanguageClass('php" onmouseover="alert(1)'), 'crafted gist language yields no class');
+assertSame('', gistLanguageClass('NotARealLanguage'), 'unknown gist language yields no class');
+assertSame('', gistLanguageClass(null), 'missing gist language yields no class');
+$evilFile = renderGistFile('x.php', 'code', 'php"><svg onload=alert(1)>', 'javascript:alert(1)');
+assertNotContains('onload', $evilFile, 'crafted gist language cannot inject markup');
+assertNotContains('javascript:', $evilFile, 'crafted gist URL cannot inject a javascript: link');
+assertContains('href="https://gist.github.com/"', $evilFile, 'crafted gist URL falls back to gist.github.com');
+
+assertSame('https://gist.github.com/user/abc123', gistSafeHtmlUrl('https://gist.github.com/user/abc123', 'fallback'), 'valid gist html_url is kept');
+assertSame('fallback', gistSafeHtmlUrl('https://gist.github.com.evil.example/user/abc123', 'fallback'), 'lookalike gist html_url host is rejected');
+assertSame('fallback', gistSafeHtmlUrl('http://gist.github.com/user/abc123', 'fallback'), 'plain-http gist html_url is rejected');
+assertSame('fallback', gistSafeHtmlUrl('https://gist.github.com@evil.example/user/abc123', 'fallback'), 'userinfo-spoofed gist html_url is rejected');
+assertSame('fallback', gistSafeHtmlUrl(['https://gist.github.com/user/abc123'], 'fallback'), 'non-string gist html_url is rejected');
+assertSame('fallback', gistSafeHtmlUrl(null, 'fallback'), 'missing gist html_url uses the fallback');
+
+$now = 1_700_000_000;
+assertSame('fetch', gistCacheDecision(null, $now), 'uncached gist is fetched');
+assertSame('hit', gistCacheDecision(['payload' => '{"files":{}}', 'fetched_at' => $now - 60], $now), 'fresh cached gist is a hit');
+assertSame('fetch', gistCacheDecision(['payload' => '{"files":{}}', 'fetched_at' => $now - GIST_CACHE_TTL - 1], $now), 'stale cached gist is refetched');
+assertSame('negative', gistCacheDecision(['payload' => '', 'fetched_at' => $now - 60], $now), 'recent gist failure is negative-cached');
+assertSame('fetch', gistCacheDecision(['payload' => '', 'fetched_at' => $now - GIST_NEGATIVE_CACHE_TTL - 1], $now), 'expired negative gist cache is retried');
+
+$selection = gistEmbedSelection(['aaa111', 'bbb222', 'aaa111', 'ccc333', 'ddd444'], 2);
+assertSame(['aaa111' => true, 'bbb222' => true, 'ccc333' => false, 'ddd444' => false], $selection, 'gist cap allows the first distinct gists and duplicates are free');
+assertSame([], gistEmbedSelection([], 2), 'gist cap selection of no gists is empty');
+
+// Negative cache + per-post cap end to end, served from gist_cache (no network):
+// a fresh failure row must render the error block instead of refetching.
+$deadId = 'deadbeefcafe';
+getDb()->prepare('INSERT OR REPLACE INTO gist_cache (gist_id, payload, fetched_at) VALUES (?, ?, ?)')
+    ->execute([$deadId, '', time()]);
+$deadHtml = renderGistsInHtml('<script src="https://gist.github.com/user/' . $deadId . '.js"></script>');
+assertContains('Unable to load gist', $deadHtml, 'negative-cached gist renders the fallback without refetching');
+
+// More distinct gists than the cap: excess degrade to the link fallback even
+// though every one of them is cached and would otherwise render.
+$manyHtml = '';
+for ($i = 0; $i < GIST_MAX_PER_POST + 2; $i++) {
+    $capId = sprintf('cafe%04d', $i);
+    getDb()->prepare('INSERT OR REPLACE INTO gist_cache (gist_id, payload, fetched_at) VALUES (?, ?, ?)')
+        ->execute([$capId, json_encode([
+            'html_url' => 'https://evil.example/' . $capId,
+            'files' => ['f.txt' => ['filename' => 'f.txt', 'language' => 'Text', 'content' => 'cap-body-' . $i]],
+        ]), time()]);
+    $manyHtml .= '<script src="https://gist.github.com/user/' . $capId . '.js"></script>';
+}
+$manyRendered = renderGistsInHtml($manyHtml);
+assertSame(GIST_MAX_PER_POST, substr_count($manyRendered, 'class="gist-embed"'), 'at most the capped number of gists render per post');
+assertSame(2, substr_count($manyRendered, 'gist-error'), 'excess gists degrade to the link fallback');
+assertNotContains('evil.example', $manyRendered, 'cached foreign html_url is never rendered');
+assertContains('https://gist.github.com/cafe0000', $manyRendered, 'foreign html_url falls back to the canonical gist URL');
+// A duplicate of an already-rendered gist reuses the rendering.
+$dupHtml = renderGistsInHtml(
+    '<script src="https://gist.github.com/user/cafe0000.js"></script>'
+    . '<script src="https://gist.github.com/user/cafe0000.js"></script>'
+);
+assertSame(2, substr_count($dupHtml, 'cap-body-0'), 'duplicate gist tags both render from one lookup');
+
 $gistId = 'abc123def456';
 $gistPayload = json_encode([
     'html_url' => 'https://gist.github.com/user/' . $gistId,
