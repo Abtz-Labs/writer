@@ -42,6 +42,13 @@ define('OG_DIR', getenv('WRITER_OG_DIR') ?: __DIR__ . '/og-images');
 define('OG_FONT', __DIR__ . '/assets/fonts/DejaVuSans.ttf');
 define('OG_FONT_BOLD', __DIR__ . '/assets/fonts/DejaVuSans-Bold.ttf');
 define('GIST_CACHE_TTL', 3600);
+define('GIST_NEGATIVE_CACHE_TTL', 300);
+define('GIST_MAX_RESPONSE_BYTES', 2 * 1024 * 1024);
+define('GIST_MAX_PER_POST', 5);
+define('GIST_MAX_FILES', 10);
+define('GIST_FETCH_TIMEOUT_SECONDS', 5);
+define('GIST_TOTAL_BUDGET_SECONDS', 10);
+define('GIST_MAX_REDIRECTS', 3);
 define('SESSION_LIFETIME', 86400);
 define('PAGE_SIZE', 10);
 define('ESM_ORIGIN', 'https://esm.sh');
@@ -1861,56 +1868,285 @@ function extractGistId(string $url): ?string
   return null;
 }
 
-/** Fetch and JSON-decode a URL (10s timeout), or null on any failure. */
-function httpGetJson(string $url): ?array
+/**
+ * True only for an https URL on exactly api.github.com (no userinfo, no
+ * non-standard port). The gist fetch must never be redirected elsewhere:
+ * a redirect to another host would turn this fixed-host lookup into SSRF.
+ */
+function gistApiUrlAllowed(string $url): bool
 {
-  if (function_exists('curl_init')) {
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-      CURLOPT_RETURNTRANSFER => true,
-      CURLOPT_FOLLOWLOCATION => true,
-      CURLOPT_TIMEOUT => 10,
-      CURLOPT_USERAGENT => 'Writer/1.0',
-      CURLOPT_HTTPHEADER => ['Accept: application/vnd.github.v3+json'],
-    ]);
-    $body = curl_exec($ch);
-    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-    curl_close($ch);
-    if ($body === false || $status < 200 || $status >= 300) {
-      return null;
-    }
-  } else {
-    // Degraded fallback when ext-curl is missing: no status-code check.
-    $ctx = stream_context_create(['http' => [
-      'timeout' => 10,
-      'ignore_errors' => true,
-      'header' => "User-Agent: Writer/1.0\r\nAccept: application/vnd.github.v3+json\r\n",
-    ]]);
-    $body = @file_get_contents($url, false, $ctx);
-    if ($body === false) {
-      return null;
-    }
+  $parts = parse_url($url);
+  if ($parts === false) {
+    return false;
   }
-  $data = json_decode((string) $body, true);
-  return is_array($data) ? $data : null;
+  return strtolower($parts['scheme'] ?? '') === 'https'
+    && strtolower($parts['host'] ?? '') === 'api.github.com'
+    && !isset($parts['user']) && !isset($parts['pass'])
+    && (!isset($parts['port']) || $parts['port'] === 443);
 }
 
-/** Cached gist lookup (1h TTL, gist_cache table), or null on failure. */
-function fetchGistJson(string $gistId): ?array
+/**
+ * Resolve a redirect Location against the current API URL, or null when the
+ * target is not an allowed api.github.com https URL. Relative targets stay
+ * on api.github.com by construction; absolute ones must pass the allowlist.
+ */
+function gistRedirectTarget(string $currentUrl, ?string $location): ?string
+{
+  if ($location === null || trim($location) === '' || !gistApiUrlAllowed($currentUrl)) {
+    return null;
+  }
+  $location = trim($location);
+  if (preg_match('/[\x00-\x20\x7f\\\\]/', $location)) {
+    return null;
+  }
+  if (str_starts_with($location, '/') && !str_starts_with($location, '//')) {
+    $location = 'https://api.github.com' . $location;
+  }
+  return gistApiUrlAllowed($location) ? $location : null;
+}
+
+/** hljs class for a GitHub-reported language, '' when not allowlisted. */
+function gistLanguageClass(?string $language): string
+{
+  if ($language === null) {
+    return '';
+  }
+  // Allowlist: cached/third-party language strings are never interpolated
+  // into the class attribute raw; anything unknown renders unhighlighted.
+  static $allowed = [
+    'bash' => 'bash', 'shell' => 'bash', 'sh' => 'bash', 'zsh' => 'bash',
+    'c' => 'c', 'c++' => 'cpp', 'cpp' => 'cpp', 'c#' => 'csharp',
+    'css' => 'css', 'dart' => 'dart', 'diff' => 'diff',
+    'dockerfile' => 'dockerfile', 'elixir' => 'elixir', 'erlang' => 'erlang',
+    'f#' => 'fsharp', 'go' => 'go', 'graphql' => 'graphql',
+    'groovy' => 'groovy', 'haskell' => 'haskell', 'html' => 'xml',
+    'ini' => 'ini', 'java' => 'java', 'javascript' => 'javascript',
+    'json' => 'json', 'kotlin' => 'kotlin', 'less' => 'less',
+    'lua' => 'lua', 'makefile' => 'makefile', 'markdown' => 'markdown',
+    'objective-c' => 'objectivec', 'perl' => 'perl', 'php' => 'php',
+    'plain text' => 'plaintext', 'plaintext' => 'plaintext',
+    'text' => 'plaintext', 'powershell' => 'powershell',
+    'python' => 'python', 'r' => 'r', 'ruby' => 'ruby', 'rust' => 'rust',
+    'scala' => 'scala', 'scss' => 'scss', 'sql' => 'sql',
+    'swift' => 'swift', 'toml' => 'ini', 'typescript' => 'typescript',
+    'vim script' => 'vim', 'vue' => 'xml', 'xml' => 'xml',
+    'yaml' => 'yaml',
+  ];
+  $slug = $allowed[strtolower(trim($language))] ?? null;
+  return $slug === null ? '' : 'language-' . $slug;
+}
+
+/**
+ * The gist html_url from the API/cache, or $fallback unless it is exactly an
+ * https://gist.github.com/ URL (no userinfo, no non-standard port).
+ */
+function gistSafeHtmlUrl(mixed $url, string $fallback): string
+{
+  if (!is_string($url) || $url === '' || preg_match('/[\x00-\x20\x7f\\\\]/', $url)) {
+    return $fallback;
+  }
+  $parts = parse_url($url);
+  if ($parts === false
+    || strtolower($parts['scheme'] ?? '') !== 'https'
+    || strtolower($parts['host'] ?? '') !== 'gist.github.com'
+    || isset($parts['user']) || isset($parts['pass'])
+    || (isset($parts['port']) && $parts['port'] !== 443)) {
+    return $fallback;
+  }
+  return $url;
+}
+
+/**
+ * Cache decision for a gist_cache row: 'hit' (fresh payload), 'negative'
+ * (recent failure, do not refetch yet) or 'fetch'. Failures are stored as an
+ * empty payload so a dead/rate-limited gist is not refetched on every view.
+ */
+function gistCacheDecision(?array $row, int $now): string
+{
+  if ($row === null) {
+    return 'fetch';
+  }
+  $age = $now - (int) ($row['fetched_at'] ?? 0);
+  $payload = $row['payload'] ?? '';
+  if (is_string($payload) && $payload !== '') {
+    $decoded = json_decode($payload, true);
+    if (is_array($decoded)) {
+      return $age < GIST_CACHE_TTL ? 'hit' : 'fetch';
+    }
+  }
+  return $age < GIST_NEGATIVE_CACHE_TTL ? 'negative' : 'fetch';
+}
+
+/**
+ * Which distinct gist ids may be fetched/rendered for one post: the first
+ * GIST_MAX_PER_POST distinct ids; duplicates never consume extra slots.
+ * Returns a map of gist id => allowed.
+ */
+function gistEmbedSelection(array $gistIds, int $max = GIST_MAX_PER_POST): array
+{
+  $selection = [];
+  foreach ($gistIds as $gistId) {
+    if (!is_string($gistId) || isset($selection[$gistId])) {
+      continue;
+    }
+    $selection[$gistId] = count(array_filter($selection)) < $max;
+  }
+  return $selection;
+}
+
+/**
+ * One HTTP GET with redirects NOT followed. Returns
+ * [status, location, body]; body is null when the response exceeds
+ * GIST_MAX_RESPONSE_BYTES or the request fails.
+ */
+function gistHttpGetOnce(string $url, float $timeoutSeconds): array
+{
+  $timeoutSeconds = max(0.1, $timeoutSeconds);
+  if (function_exists('curl_init')) {
+    $body = '';
+    $location = null;
+    $tooLarge = false;
+    $ch = curl_init($url);
+    $options = [
+      CURLOPT_RETURNTRANSFER => false,
+      CURLOPT_FOLLOWLOCATION => false,
+      CURLOPT_TIMEOUT_MS => (int) round($timeoutSeconds * 1000),
+      CURLOPT_CONNECTTIMEOUT_MS => (int) round(min(3.0, $timeoutSeconds) * 1000),
+      CURLOPT_USERAGENT => 'Writer/1.0',
+      CURLOPT_HTTPHEADER => ['Accept: application/vnd.github.v3+json'],
+      CURLOPT_HEADERFUNCTION => function ($ch, string $line) use (&$location): int {
+        if (stripos($line, 'Location:') === 0) {
+          $location = trim(substr($line, strlen('Location:')));
+        }
+        return strlen($line);
+      },
+      CURLOPT_WRITEFUNCTION => function ($ch, string $chunk) use (&$body, &$tooLarge): int {
+        if (strlen($body) + strlen($chunk) > GIST_MAX_RESPONSE_BYTES) {
+          $tooLarge = true;
+          return 0; // abort the transfer
+        }
+        $body .= $chunk;
+        return strlen($chunk);
+      },
+    ];
+    if (defined('CURLPROTO_HTTPS')) {
+      $options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+    }
+    curl_setopt_array($ch, $options);
+    $ok = curl_exec($ch);
+    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    if ($ok === false || $tooLarge) {
+      return [$status, $location, null];
+    }
+    return [$status, $location, $body];
+  }
+
+  // Degraded fallback when ext-curl is missing: same no-follow, size cap,
+  // and (unlike before) a real status-code check via $http_response_header.
+  $ctx = stream_context_create(['http' => [
+    'timeout' => $timeoutSeconds,
+    'ignore_errors' => true,
+    'follow_location' => 0,
+    'max_redirects' => 1,
+    'header' => "User-Agent: Writer/1.0\r\nAccept: application/vnd.github.v3+json\r\n",
+  ]]);
+  $body = @file_get_contents($url, false, $ctx, 0, GIST_MAX_RESPONSE_BYTES + 1);
+  $status = 0;
+  $location = null;
+  foreach ($http_response_header ?? [] as $line) {
+    if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m)) {
+      $status = (int) $m[1];
+    } elseif (stripos($line, 'Location:') === 0) {
+      $location = trim(substr($line, strlen('Location:')));
+    }
+  }
+  if ($body === false || strlen($body) > GIST_MAX_RESPONSE_BYTES) {
+    return [$status, $location, null];
+  }
+  return [$status, $location, $body];
+}
+
+/**
+ * Fetch and JSON-decode an api.github.com URL, or null on any failure.
+ * Redirects are followed manually, at most GIST_MAX_REDIRECTS, and only to
+ * https://api.github.com — never to another host.
+ */
+function httpGetJson(string $url, float $timeoutSeconds = GIST_FETCH_TIMEOUT_SECONDS): ?array
+{
+  $deadline = microtime(true) + max(0.1, $timeoutSeconds);
+  for ($redirects = 0; ; $redirects++) {
+    if (!gistApiUrlAllowed($url)) {
+      return null;
+    }
+    $remaining = $deadline - microtime(true);
+    if ($remaining <= 0) {
+      return null;
+    }
+    [$status, $location, $body] = gistHttpGetOnce($url, $remaining);
+    if ($status >= 300 && $status < 400) {
+      if ($redirects >= GIST_MAX_REDIRECTS) {
+        return null;
+      }
+      $target = gistRedirectTarget($url, $location);
+      if ($target === null) {
+        return null;
+      }
+      $url = $target;
+      continue;
+    }
+    if ($body === null || $status < 200 || $status >= 300) {
+      return null;
+    }
+    $data = json_decode($body, true);
+    return is_array($data) ? $data : null;
+  }
+}
+
+/**
+ * Cached gist lookup (1h TTL, gist_cache table), or null on failure.
+ * Failures are negative-cached for GIST_NEGATIVE_CACHE_TTL. $budgetSeconds
+ * bounds the network wait when the caller renders several gists; a cache
+ * hit never consumes it, and exhausting it is not negative-cached (the gist
+ * itself did not fail).
+ */
+function fetchGistJson(string $gistId, ?float $budgetSeconds = null): ?array
 {
   $db = getDb();
   $stmt = $db->prepare('SELECT payload, fetched_at FROM gist_cache WHERE gist_id = ?');
   $stmt->execute([$gistId]);
   $row = $stmt->fetch();
-  if ($row !== false && (time() - (int) $row['fetched_at']) < GIST_CACHE_TTL) {
-    $cached = json_decode($row['payload'], true);
-    if (is_array($cached)) {
-      return $cached;
-    }
+  $row = $row === false ? null : $row;
+  $decision = gistCacheDecision($row, time());
+  if ($decision === 'hit') {
+    return json_decode($row['payload'], true);
+  }
+  if ($decision === 'negative') {
+    return null;
+  }
+  $stale = null;
+  if ($row !== null && is_string($row['payload'] ?? null) && $row['payload'] !== '') {
+    $decoded = json_decode($row['payload'], true);
+    $stale = is_array($decoded) ? $decoded : null;
   }
 
-  $gist = httpGetJson('https://api.github.com/gists/' . $gistId);
+  $timeout = (float) GIST_FETCH_TIMEOUT_SECONDS;
+  if ($budgetSeconds !== null) {
+    if ($budgetSeconds < 0.5) {
+      return $stale;
+    }
+    $timeout = min($timeout, $budgetSeconds);
+  }
+  $gist = httpGetJson('https://api.github.com/gists/' . $gistId, $timeout);
   if ($gist === null) {
+    if ($stale !== null) {
+      // Keep serving the stale copy; retry only after the negative TTL.
+      $db->prepare('UPDATE gist_cache SET fetched_at = ? WHERE gist_id = ?')
+        ->execute([time() - GIST_CACHE_TTL + GIST_NEGATIVE_CACHE_TTL, $gistId]);
+      return $stale;
+    }
+    $db->prepare('INSERT OR REPLACE INTO gist_cache (gist_id, payload, fetched_at) VALUES (?, ?, ?)')
+      ->execute([$gistId, '', time()]);
     return null;
   }
   $db->prepare('INSERT OR REPLACE INTO gist_cache (gist_id, payload, fetched_at) VALUES (?, ?, ?)')
@@ -1941,19 +2177,21 @@ WR_GIST_SVG;
 /**
  * Render one gist file block. Content is escaped, not highlighted: highlight.js
  * runs client-side from the CDN (see renderPage), so the markup only carries the
- * `hljs language-*` hooks.
+ * `hljs language-*` hooks. Language and URL are allowlist-validated here too,
+ * so no caller can smuggle markup through cached third-party fields.
  */
 function renderGistFile(string $filename, string $content, ?string $language, string $gistUrl): string
 {
-  $langClass = ($language !== null && $language !== '') ? 'language-' . strtolower($language) : '';
+  $langClass = gistLanguageClass($language);
+  $safeUrl = gistSafeHtmlUrl($gistUrl, 'https://gist.github.com/');
   return "\n    <div class=\"gist-file\">"
     . "\n      <div class=\"gist-file-header\">\n"
     . gistIconSvg()
     . "\n        <span class=\"gist-filename\">" . h($filename) . "</span>"
-    . "\n        <a href=\"" . h($gistUrl) . "\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"gist-link\">View on GitHub &rarr;</a>"
+    . "\n        <a href=\"" . h($safeUrl) . "\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"gist-link\">View on GitHub &rarr;</a>"
     . "\n      </div>"
     . "\n      <div class=\"gist-file-body\">"
-    . "\n        <pre><code class=\"hljs " . $langClass . "\">" . h($content) . "</code></pre>"
+    . "\n        <pre><code class=\"hljs" . ($langClass !== '' ? ' ' . h($langClass) : '') . "\">" . h($content) . "</code></pre>"
     . "\n      </div>"
     . "\n    </div>\n  ";
 }
@@ -1965,7 +2203,12 @@ function renderGistError(string $gistId): string
     . "\n        </div>\n      ";
 }
 
-/** Replace gist `<script src>` tags with styled embeds (fetch + 1h cache). */
+/**
+ * Replace gist `<script src>` tags with styled embeds (fetch + 1h cache).
+ * At most GIST_MAX_PER_POST distinct gists are fetched/rendered, duplicates
+ * share one fetch and one rendering, and all fetches together share a
+ * GIST_TOTAL_BUDGET_SECONDS budget; excess gists degrade to a plain link.
+ */
 function renderGistsInHtml(string $html): string
 {
   if (!preg_match_all(
@@ -1977,36 +2220,57 @@ function renderGistsInHtml(string $html): string
     return $html;
   }
 
-  $result = $html;
+  $ids = [];
   foreach ($matches as $match) {
+    $ids[] = extractGistId($match[1]);
+  }
+  $selection = gistEmbedSelection(array_filter($ids));
+  $deadline = microtime(true) + GIST_TOTAL_BUDGET_SECONDS;
+  $renderedById = [];
+
+  $result = $html;
+  foreach ($matches as $index => $match) {
     $fullTag = $match[0];
-    $gistId = extractGistId($match[1]);
+    $gistId = $ids[$index];
     if ($gistId === null) {
       continue;
     }
-
-    $gist = fetchGistJson($gistId);
-    if ($gist === null) {
+    if (!($selection[$gistId] ?? false)) {
       $result = strReplaceFirst($fullTag, renderGistError($gistId), $result);
       continue;
     }
+    if (array_key_exists($gistId, $renderedById)) {
+      $result = strReplaceFirst($fullTag, $renderedById[$gistId], $result);
+      continue;
+    }
 
-    $files = array_values((array) ($gist['files'] ?? []));
+    $gist = fetchGistJson($gistId, $deadline - microtime(true));
+    if ($gist === null) {
+      $renderedById[$gistId] = renderGistError($gistId);
+      $result = strReplaceFirst($fullTag, $renderedById[$gistId], $result);
+      continue;
+    }
+
+    $files = array_slice(array_values((array) ($gist['files'] ?? [])), 0, GIST_MAX_FILES);
     if (count($files) === 0) {
       continue;
     }
 
-    $gistUrl = ($gist['html_url'] ?? '') !== '' ? $gist['html_url'] : 'https://gist.github.com/' . $gistId;
+    $gistUrl = gistSafeHtmlUrl($gist['html_url'] ?? null, 'https://gist.github.com/' . $gistId);
     $rendered = '';
     foreach ($files as $file) {
+      if (!is_array($file)) {
+        continue;
+      }
       $rendered .= renderGistFile(
-        (string) ($file['filename'] ?? ''),
-        (string) ($file['content'] ?? ''),
-        isset($file['language']) ? (string) $file['language'] : null,
-        (string) $gistUrl
+        is_string($file['filename'] ?? null) ? $file['filename'] : '',
+        is_string($file['content'] ?? null) ? $file['content'] : '',
+        is_string($file['language'] ?? null) ? $file['language'] : null,
+        $gistUrl
       );
     }
-    $result = strReplaceFirst($fullTag, '<div class="gist-embed">' . $rendered . '</div>', $result);
+    $renderedById[$gistId] = '<div class="gist-embed">' . $rendered . '</div>';
+    $result = strReplaceFirst($fullTag, $renderedById[$gistId], $result);
   }
 
   return $result;
