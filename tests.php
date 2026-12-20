@@ -447,6 +447,54 @@ assertNotContains('javascript:', renderBodyHtml('[x](javascript:alert(1))'), 'a 
 assertNotContains('<iframe', renderBodyHtml('<iframe src="https://evil.example"></iframe>'), 'an iframe is neutralized');
 assertNotContains('<style>', renderBodyHtml('<style>body{color:red}</style>'), 'a style tag is neutralized');
 
+// Sanitizer hardening: gist shape, duplicates, data:, protocol-relative,
+// poster/cite schemes, forced rel, cover_image scheme.
+assertContains('gist.github.com/user/abc123.js?file=x.php', renderBodyHtml('<script src="https://gist.github.com/user/abc123.js?file=x.php"></script>'), 'a gist embed with a file query survives');
+assertNotContains('<script', renderBodyHtml('<script src="https://gist.github.com.evil.example/user/abc123.js"></script>'), 'a gist lookalike host script is removed');
+assertNotContains('<script', renderBodyHtml('<script src="https://gist.github.com@evil.example/user/abc123.js"></script>'), 'a gist userinfo trick script is removed');
+assertNotContains('<script', renderBodyHtml('<script src="https://gist.github.com/user/abc123"></script>'), 'a gist script without .js is removed');
+assertNotContains('evil.example', renderBodyHtml('<script src="https://gist.github.com/user/abc123.js" src="https://evil.example/x.js"></script>'), 'a duplicate-src script payload is rejected');
+assertNotContains('<script', renderBodyHtml('<script src="https://gist.github.com/user/abc123.js" src="https://evil.example/x.js"></script>'), 'a duplicate-src script is removed entirely');
+assertNotContains('<script', renderBodyHtml('<script src="https://evil.example/x.js" src="https://gist.github.com/user/abc123.js"></script>'), 'a reversed duplicate-src script is removed');
+$dupHref = renderBodyHtml('<a href="https://ok.example" href="javascript:alert(1)">go</a>');
+assertTrue(substr_count($dupHref, 'href=') === 1 && str_contains($dupHref, 'https://ok.example') && !str_contains($dupHref, 'javascript:'), 'a duplicate href keeps only the first');
+assertNotContains('javascript:', renderBodyHtml('<a href="javascript:alert(1)" href="https://ok.example">go</a>'), 'a duplicate href cannot resurrect a safe second value');
+$dupImg = renderBodyHtml('<img src="https://ok.example/a.png" src="https://evil.example/b.png">');
+assertTrue(substr_count($dupImg, 'src=') === 1 && !str_contains($dupImg, 'evil.example'), 'a duplicate img src keeps only the first');
+assertNotContains('data:image/svg', renderBodyHtml('<img src="data:image/svg+xml;base64,PHN2Zz4=">'), 'a data:image/svg+xml img src is rejected');
+assertContains('data:image/png;base64,iVBORw0KGgo=', renderBodyHtml('<img src="data:image/png;base64,iVBORw0KGgo=">'), 'a raster data:image img src is kept');
+assertNotContains('data:', renderBodyHtml('<a href="data:image/png;base64,iVBORw0KGgo=">x</a>'), 'a data: URL on a link href is rejected');
+assertNotContains('data:', renderBodyHtml('<a href="data:text/html;base64,PHNjcmlwdD4=">x</a>'), 'a data:text/html link href is rejected');
+assertNotContains('data:', renderBodyHtml('<video src="data:video/mp4;base64,AAAA"></video>'), 'a data: video src is rejected');
+assertNotContains('evil.example', renderBodyHtml('<a href="//evil.example/x">x</a>'), 'a protocol-relative href is rejected');
+assertNotContains('evil.example', renderBodyHtml('<a href="/\\evil.example/x">x</a>'), 'a slash-backslash href is rejected');
+assertNotContains('evil.example', renderBodyHtml('<a href="\\/evil.example/x">x</a>'), 'a backslash-slash href is rejected');
+assertNotContains('evil.example', renderBodyHtml('<img src="//evil.example/x.png">'), 'a protocol-relative img src is rejected');
+assertNotContains('evil.example', renderBodyHtml('<a href="&sol;&sol;evil.example/x">x</a>'), 'an entity-encoded protocol-relative href is rejected');
+assertNotContains('javascript:', renderBodyHtml('<a href="&Tab;javascript:alert(1)">x</a>'), 'an entity-tab javascript: href is rejected');
+assertContains('href="/local/page"', renderBodyHtml('<a href="/local/page">x</a>'), 'a site-relative href is kept');
+assertNotContains('javascript:', renderBodyHtml('<video poster="javascript:alert(1)" src="https://ok.example/v.mp4"></video>'), 'a javascript: video poster is rejected');
+assertContains('poster="https://ok.example/p.jpg"', renderBodyHtml('<video poster="https://ok.example/p.jpg" src="https://ok.example/v.mp4"></video>'), 'an https video poster is kept');
+assertNotContains('javascript:', renderBodyHtml('<blockquote cite="javascript:alert(1)">q</blockquote>'), 'a javascript: blockquote cite is rejected');
+assertContains('cite="https://ok.example/source"', renderBodyHtml('<blockquote cite="https://ok.example/source">q</blockquote>'), 'an https blockquote cite is kept');
+assertContains('rel="noopener noreferrer"', renderBodyHtml('<a href="https://ok.example" target="_blank">x</a>'), 'target=_blank forces rel=noopener noreferrer');
+$relOut = renderBodyHtml('<a href="https://ok.example" target="_blank" rel="opener nofollow">x</a>');
+assertTrue(str_contains($relOut, 'rel="nofollow noopener noreferrer"'), 'an author rel=opener is replaced, other tokens kept');
+assertSame('https://ok.example/c.jpg', safeCoverImageUrl('https://ok.example/c.jpg'), 'an https cover_image is accepted');
+assertSame('', safeCoverImageUrl('javascript:alert(1)'), 'a javascript: cover_image is rejected');
+assertSame('', safeCoverImageUrl('//evil.example/c.jpg'), 'a protocol-relative cover_image is rejected');
+assertSame('', safeCoverImageUrl('/\\evil.example/c.jpg'), 'a slash-backslash cover_image is rejected');
+assertSame('', safeCoverImageUrl('data:image/svg+xml;base64,PHN2Zz4='), 'a data:image/svg+xml cover_image is rejected');
+assertSame('/images/c.jpg', safeCoverImageUrl('/images/c.jpg'), 'a relative cover_image is accepted');
+assertTrue(validatePostInput(['title' => 'T', 'body' => 'B', 'cover_image' => 'javascript:alert(1)']) !== [], 'saving a javascript: cover_image fails validation');
+assertSame([], validatePostInput(['title' => 'T', 'body' => 'B', 'cover_image' => 'https://ok.example/c.jpg']), 'saving an https cover_image passes validation');
+assertSame('https://ok.example/cover.jpg', firstImageFromBody('![a](javascript:alert(1))', 'https://ok.example/cover.jpg'), 'an unsafe first body image falls back to the cover');
+assertSame('', firstImageFromBody('', '//evil.example/c.jpg'), 'an unsafe cover is not used as first image');
+$coverView = viewPost(['post' => ['slug' => 's', 'title' => 'T', 'cover_image' => 'javascript:alert(1)', 'published_at' => '2026-01-01T00:00:00Z', 'reading_time' => 1, 'tags' => [], 'bodyHtml' => '<p>b</p>'], 'settings' => [], 'prevPost' => null, 'nextPost' => null]);
+assertNotContains('javascript:', $coverView, 'rendering drops an unsafe stored cover_image');
+$coverViewOk = viewPost(['post' => ['slug' => 's', 'title' => 'T', 'cover_image' => 'https://ok.example/c.jpg', 'published_at' => '2026-01-01T00:00:00Z', 'reading_time' => 1, 'tags' => [], 'bodyHtml' => '<p>b</p>'], 'settings' => [], 'prevPost' => null, 'nextPost' => null]);
+assertContains('post-cover-image', $coverViewOk, 'rendering keeps a safe cover_image');
+
 // ─── METADATA ─────────────────────────────────────────────
 group('Metadata');
 
