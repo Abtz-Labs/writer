@@ -883,7 +883,9 @@ function generateSlug(string $title): string
 
 function generateUniqueSlug(array $posts, string $baseSlug, ?string $excludeId = null): string
 {
-  $slugs = [];
+  // 'site' is reserved for the site OG card (/og/site.png, ogCachePath('site')):
+  // a post with that slug would collide with / shadow the site cache file.
+  $slugs = ['site'];
   foreach ($posts as $p) {
     if ($excludeId !== null && ($p['id'] ?? null) === $excludeId) {
       continue;
@@ -2676,15 +2678,24 @@ function renderGistsInHtml(string $html): string
 // OG IMAGES
 // ============================================================================
 
-function ogCachePath(string $slug): string
+/**
+ * Cache path for an OG slug, or null when the slug is outside the allowlist.
+ * Generated slugs are always ^[a-z0-9-]+$, but imported/legacy slugs in the DB
+ * may not be (traversal, separators, dots, uppercase, underscores); those must
+ * never become a filesystem path, for reading, writing, or unlinking.
+ */
+function ogCachePath(string $slug): ?string
 {
+  if (!preg_match('/^[a-z0-9-]+$/', $slug)) {
+    return null;
+  }
   return OG_DIR . '/' . $slug . '.png';
 }
 
 function clearOGCache(string $slug): void
 {
   $path = ogCachePath($slug);
-  if (is_file($path)) {
+  if ($path !== null && is_file($path)) {
     unlink($path);
   }
 }
@@ -2778,10 +2789,15 @@ function generateOGImage(string $title, string $byline, ?string $outputPath = nu
 
   if ($outputPath !== null) {
     $dir = dirname($outputPath);
-    if (!is_dir($dir)) {
-      mkdir($dir, 0777, true);
+    if (is_dir($dir) || @mkdir($dir, 0755, true) || is_dir($dir)) {
+      // Atomic publish: write a temp file in the same directory, then rename
+      // over the cache file, so concurrent readers never see a partial PNG
+      // and a failed write leaves any previous cache intact.
+      $tmpPath = $dir . '/.og-' . bin2hex(random_bytes(8)) . '.tmp';
+      if (@file_put_contents($tmpPath, $buffer) !== strlen($buffer) || !@rename($tmpPath, $outputPath)) {
+        @unlink($tmpPath);
+      }
     }
-    file_put_contents($outputPath, $buffer);
   }
   return $buffer;
 }
@@ -2807,7 +2823,7 @@ function sendPngFile(string $path): never
 function serveOgSite(array $m): never
 {
   $cachePath = ogCachePath('site');
-  if (is_file($cachePath)) {
+  if ($cachePath !== null && is_file($cachePath)) {
     sendPngFile($cachePath);
   }
   $settings = webSettings();
@@ -2818,24 +2834,28 @@ function serveOgSite(array $m): never
 function serveOgPost(array $m): never
 {
   $slug = urldecode($m[1]);
-  // The slug becomes a cache filename; reject anything that could escape OG_DIR.
-  if ($slug === '' || str_contains($slug, '..') || preg_match('#[/\\\\\x00]#', $slug)) {
+  // The slug becomes a cache filename; ogCachePath rejects anything outside
+  // ^[a-z0-9-]+$ (traversal, separators, imported slugs) with null.
+  $cachePath = ogCachePath($slug);
+  if ($cachePath === null) {
     http_response_code(404);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'Not found';
     exit;
   }
-  $cachePath = ogCachePath($slug);
-  if (is_file($cachePath)) {
-    sendPngFile($cachePath);
-  }
 
+  // Published check BEFORE the cache: a stale cache file (unpublish/delete
+  // whose clear failed, slug reuse) must not resurrect a draft's OG card.
   $post = dbFindPostBySlug($slug);
   if ($post === null || $post['status'] !== 'published') {
     http_response_code(404);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'Not found';
     exit;
+  }
+
+  if (is_file($cachePath)) {
+    sendPngFile($cachePath);
   }
 
   $settings = webSettings();
@@ -8071,6 +8091,11 @@ function apiUpdatePost(string $slug, array $input): never
   if (is_string($bodyInput) && jsTruthy($titleInput) && $titleInput !== $post['title']) {
     $inferred = inferMetadata($titleInput, $processedBody);
     $newSlug = uniqueSlugFromDb($inferred['slug'], $post['id']);
+  }
+  if ($newSlug === 'site') {
+    // Reserved for /og/site.png (see generateUniqueSlug); also migrates a
+    // legacy/imported post still holding the reserved slug on any update.
+    $newSlug = uniqueSlugFromDb($newSlug, $post['id']);
   }
 
   $updated = $post;

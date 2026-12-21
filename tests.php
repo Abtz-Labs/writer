@@ -596,6 +596,15 @@ assertSame('hello', generateUniqueSlug([['slug' => 'other']], 'hello'), 'uniqueS
 assertSame('hello-1', generateUniqueSlug([['slug' => 'hello']], 'hello'), 'uniqueSlug appends -1 when taken');
 assertSame('hello-3', generateUniqueSlug([['slug' => 'hello'], ['slug' => 'hello-1'], ['slug' => 'hello-2']], 'hello'), 'uniqueSlug finds next number');
 assertSame('hello', generateUniqueSlug([['id' => '1', 'slug' => 'hello'], ['id' => '2', 'slug' => 'hello-1']], 'hello', '1'), 'uniqueSlug excludes id');
+assertSame('site-1', generateUniqueSlug([], 'site'), 'uniqueSlug reserves the site slug for the site OG card');
+assertSame('site-2', generateUniqueSlug([['slug' => 'site-1']], 'site'), 'uniqueSlug suffixes past a taken site-1');
+
+assertSame(OG_DIR . '/hello-world.png', ogCachePath('hello-world'), 'ogCachePath accepts an allowlisted slug');
+assertSame(OG_DIR . '/site.png', ogCachePath('site'), 'ogCachePath accepts the reserved site slug');
+assertSame(null, ogCachePath('../index'), 'ogCachePath rejects a traversal slug');
+assertSame(null, ogCachePath('a/b'), 'ogCachePath rejects a slug with a separator');
+assertSame(null, ogCachePath('Hello_World'), 'ogCachePath rejects an imported slug outside the allowlist');
+assertSame(null, ogCachePath(''), 'ogCachePath rejects an empty slug');
 
 $kw = extractKeywords('JavaScript Tutorial', 'Learn JavaScript programming with examples and tutorials');
 assertContains('javascript', $kw, 'extractKeywords finds javascript');
@@ -1455,6 +1464,38 @@ assertSame('Not found', $r['body'], 'unknown OG slug returns plain "Not found"')
 
 $r = req('GET', '/og/test-post.png');
 assertSame(404, $r['status'], 'GET /og/<draft slug>.png returns 404');
+
+// A stale cache file must not resurrect a draft (or unknown) post's OG card:
+// the published check runs before the cache is served.
+@mkdir($ogDir, 0755, true);
+file_put_contents($ogDir . '/test-post.png', 'stale-draft-og');
+file_put_contents($ogDir . '/nonexistent.png', 'stale-unknown-og');
+clearstatcache();
+assertTrue(is_file($ogDir . '/test-post.png'), 'stale draft OG cache file is planted');
+$r = req('GET', '/og/test-post.png');
+assertSame(404, $r['status'], 'draft OG returns 404 despite a stale cache file');
+assertSame('Not found', $r['body'], 'stale draft OG cache bytes are not served');
+$r = req('GET', '/og/nonexistent.png');
+assertSame(404, $r['status'], 'unknown OG returns 404 despite a stale cache file');
+@unlink($ogDir . '/test-post.png');
+@unlink($ogDir . '/nonexistent.png');
+
+// Traversal / non-allowlisted slugs are rejected before any cache path is used.
+$r = req('GET', '/og/..%2f..%2findex.png');
+assertSame(404, $r['status'], 'an OG traversal slug returns 404');
+assertSame('Not found', $r['body'], 'an OG traversal slug is rejected by the OG handler');
+$r = req('GET', '/og/Hello_World.png');
+assertSame(404, $r['status'], 'an OG slug outside the allowlist returns 404');
+
+// The site slug is reserved at create and update (site OG collision).
+$r = req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Site', 'body' => 'Reserved slug body']]);
+assertSame(201, $r['status'], 'creating a post titled Site succeeds');
+assertSame('site-1', $r['json']['slug'] ?? null, 'a post titled Site is suffixed, not given the reserved slug');
+$r = req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Rename Me', 'body' => 'Before rename']]);
+assertSame('rename-me', $r['json']['slug'] ?? null, 'rename fixture post is created');
+$r = req('PUT', '/api/posts/rename-me', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Site', 'body' => 'After rename']]);
+assertSame(200, $r['status'], 'renaming a post to Site succeeds');
+assertSame('site-2', $r['json']['slug'] ?? null, 'renaming to Site is suffixed past the reserved slug');
 
 $r = req('GET', '/og/published-post.png');
 assertSame(file_get_contents($ogDir . '/published-post.png'), $r['body'], 'cached OG bytes are served on the second request');
