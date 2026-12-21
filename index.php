@@ -292,19 +292,53 @@ function verifyRecoveryKey(string $key, string $stored): bool
   return $stored !== '' && hash_equals($stored, hash('sha256', $key));
 }
 
-/** Client IP, honouring the trusted reverse proxy headers. */
+/** A syntactically valid IP from $value, or null. */
+function validIp(mixed $value): ?string
+{
+  if (!is_string($value)) {
+    return null;
+  }
+  $ip = trim($value);
+  return filter_var($ip, FILTER_VALIDATE_IP) !== false ? $ip : null;
+}
+
+/**
+ * Client IP for rate limiting.
+ *
+ * Forwarding headers are attacker-controlled unless the only way in is a
+ * proxy that sets/appends them, so they are ignored by default and the
+ * bucket is REMOTE_ADDR. Opt in explicitly via WRITER_TRUST_PROXY:
+ *   cloudflare — trust CF-Connecting-IP (only when the origin accepts
+ *                connections from Cloudflare alone)
+ *   1          — trust one reverse proxy: the X-Forwarded-For entry it
+ *                appended (the last one; earlier entries are client-
+ *                supplied), falling back to X-Real-IP
+ * Any other value fails closed to REMOTE_ADDR, as does an invalid header.
+ */
 function clientIp(): string
 {
-  foreach (['HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR'] as $header) {
-    $value = $_SERVER[$header] ?? '';
-    if (is_string($value) && trim($value) !== '') {
-      $first = trim(explode(',', $value)[0]);
-      if ($first !== '') {
-        return $first;
+  $remote = validIp($_SERVER['REMOTE_ADDR'] ?? null) ?? '0.0.0.0';
+  $mode = getenv('WRITER_TRUST_PROXY');
+  if ($mode === false || $mode === '') {
+    $mode = $_ENV['WRITER_TRUST_PROXY'] ?? ($_SERVER['WRITER_TRUST_PROXY'] ?? '');
+  }
+  $mode = strtolower(trim((string) $mode));
+
+  if ($mode === 'cloudflare') {
+    return validIp($_SERVER['HTTP_CF_CONNECTING_IP'] ?? null) ?? $remote;
+  }
+  if ($mode === '1') {
+    $forwarded = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '';
+    if (is_string($forwarded) && trim($forwarded) !== '') {
+      $entries = explode(',', $forwarded);
+      $appended = validIp(end($entries));
+      if ($appended !== null) {
+        return $appended;
       }
     }
+    return validIp($_SERVER['HTTP_X_REAL_IP'] ?? null) ?? $remote;
   }
-  return $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
+  return $remote;
 }
 
 /**
@@ -315,17 +349,37 @@ function clientIp(): string
 function rateLimitExceeded(string $bucket, string $ip, int $max, int $windowSec): bool
 {
   $db = getDb();
-  $cutoff = time() - $windowSec;
-  $db->prepare('DELETE FROM login_attempts WHERE bucket = ? AND ip = ? AND attempted_at < ?')
-    ->execute([$bucket, $ip, $cutoff]);
-  $stmt = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE bucket = ? AND ip = ? AND attempted_at >= ?');
-  $stmt->execute([$bucket, $ip, $cutoff]);
-  if ((int) $stmt->fetchColumn() >= $max) {
-    return true;
+  $now = time();
+  $cutoff = $now - $windowSec;
+  // Prune globally, not just this bucket/IP, so rows from one-off keys
+  // cannot accumulate forever. Keep the longest window in use (the
+  // onboarding hour) so a shorter login window never deletes rows the
+  // onboarding limiter still counts.
+  $pruneBefore = $now - max($windowSec, 3600);
+  // BEGIN IMMEDIATE takes the write lock up front, making the
+  // prune/count/insert atomic against concurrent attempts.
+  $db->exec('BEGIN IMMEDIATE');
+  try {
+    $db->prepare('DELETE FROM login_attempts WHERE attempted_at < ?')
+      ->execute([$pruneBefore]);
+    $stmt = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE bucket = ? AND ip = ? AND attempted_at >= ?');
+    $stmt->execute([$bucket, $ip, $cutoff]);
+    if ((int) $stmt->fetchColumn() >= $max) {
+      $db->exec('COMMIT');
+      return true;
+    }
+    $db->prepare('INSERT INTO login_attempts (bucket, ip, attempted_at, success) VALUES (?, ?, ?, 0)')
+      ->execute([$bucket, $ip, $now]);
+    $db->exec('COMMIT');
+    return false;
+  } catch (Throwable $e) {
+    try {
+      $db->exec('ROLLBACK');
+    } catch (Throwable) {
+      // No transaction was active; surface the original error.
+    }
+    throw $e;
   }
-  $db->prepare('INSERT INTO login_attempts (bucket, ip, attempted_at, success) VALUES (?, ?, ?, 0)')
-    ->execute([$bucket, $ip, time()]);
-  return false;
 }
 
 /** Clear attempts after a successful login, so valid logins are never limited. */
@@ -6348,10 +6402,12 @@ function serveLoginGet(array $m): never
 
 function serveLoginPost(array $m): never
 {
+  // CSRF first: a request that fails it must not consume (or be counted
+  // against) the login-attempt budget.
+  verifyCsrf();
   if (rateLimitExceeded('login', clientIp(), 5, 900)) {
     jsonResponse(['error' => 'Too many requests', 'message' => 'Too many login attempts. Please try again later.'], 429);
   }
-  verifyCsrf();
 
   $rawToken = isset($_POST['token']) ? trim((string) $_POST['token']) : '';
   $rawUsername = isset($_POST['username']) ? trim((string) $_POST['username']) : '';

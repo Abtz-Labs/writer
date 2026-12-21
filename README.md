@@ -73,17 +73,40 @@ php -S localhost:8080 index.php
 
 ## Configuration
 
-Writer reads one environment variable:
+Writer reads these environment variables:
 
-| Variable          | Default                     | Purpose                                        |
-| ----------------- | --------------------------- | ---------------------------------------------- |
-| `WRITER_DB_PATH`  | `writer.sqlite` beside the app | Path to the SQLite database file            |
+| Variable             | Default                        | Purpose                                        |
+| -------------------- | ------------------------------ | ---------------------------------------------- |
+| `WRITER_DB_PATH`     | `writer.sqlite` beside the app | Path to the SQLite database file               |
+| `WRITER_TRUST_PROXY` | _(unset)_                      | Which proxy forwarding headers to trust for the login/onboarding rate-limit IP (see below) |
 
 Example:
 
 ```bash
 WRITER_DB_PATH=/var/data/writer.sqlite php -S localhost:8080 index.php
 ```
+
+### `WRITER_TRUST_PROXY` and the rate-limit IP
+
+By default the login/onboarding rate limiter keys on `REMOTE_ADDR` and ignores
+`X-Forwarded-For`, `X-Real-IP` and `CF-Connecting-IP` — those headers are
+attacker-controlled when clients can reach the app directly, so trusting them
+would let anyone rotate buckets (or lock out the admin's IP) by spoofing them.
+
+Set `WRITER_TRUST_PROXY` only when a proxy is the sole ingress:
+
+- `cloudflare` — key on `CF-Connecting-IP`. **Only** safe when the origin
+  accepts connections from Cloudflare alone (Cloudflare IP allow-list,
+  Authenticated Origin Pulls/mTLS, or equivalent); if the origin is directly
+  reachable, anyone can spoof the header and you must leave this unset.
+- `1` — one trusted reverse proxy in front: key on the `X-Forwarded-For`
+  entry the proxy appended (the last one), falling back to `X-Real-IP`. The
+  proxy must overwrite/append these headers and be the only way in.
+
+Any other value is ignored (fails closed to `REMOTE_ADDR`), as is a header
+that is not a valid IP address. Note the trade-off of leaving it unset behind
+a proxy: every visitor shares the proxy's `REMOTE_ADDR` bucket, so five failed
+logins lock out login for everyone for 15 minutes.
 
 ## Admin Panel
 
@@ -155,6 +178,11 @@ For production, serve Writer behind Apache or Nginx with PHP-FPM.
 - **Deny direct file access.** Writer blocks `.sqlite`, `.env` and `.git` paths
   internally; your web server should enforce it too.
 - **Do not deploy `tests.php` or `import.php`.** Both are development-only.
+- **Behind Cloudflare** (e.g. geek.abtz.co): set
+  `WRITER_TRUST_PROXY=cloudflare` in the vhost/FastCGI params **only if** the
+  origin is locked to Cloudflare (IP allow-list or Authenticated Origin
+  Pulls). If the origin answers direct requests, leave it unset — a spoofable
+  `CF-Connecting-IP` is worse than a shared rate-limit bucket.
 
 ### Apache
 
