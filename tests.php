@@ -15,6 +15,7 @@ define('WRITER_TESTING', true);
 
 $TEST_PORT = 8091;
 $TEST_DB = __DIR__ . '/test.sqlite';
+$TEST_SETUP_TOKEN_FILE = __DIR__ . '/setup-token.txt';
 $BASE = "http://localhost:$TEST_PORT";
 $passed = 0;
 $failed = 0;
@@ -24,6 +25,10 @@ $skipped = 0;
 @unlink($TEST_DB);
 @unlink($TEST_DB . '-wal');
 @unlink($TEST_DB . '-shm');
+// Preserve any pre-existing setup token; the test server must generate a
+// fresh one beside the test DB (same directory) on first boot.
+$setupTokenBackup = is_file($TEST_SETUP_TOKEN_FILE) ? file_get_contents($TEST_SETUP_TOKEN_FILE) : null;
+@unlink($TEST_SETUP_TOKEN_FILE);
 putenv("WRITER_DB_PATH=$TEST_DB");
 $_ENV['WRITER_DB_PATH'] = $TEST_DB;
 
@@ -42,9 +47,14 @@ if (!$serverProc) {
     echo "Failed to start test server.\n";
     exit(1);
 }
-register_shutdown_function(function () use ($serverProc, $TEST_DB) {
+register_shutdown_function(function () use ($serverProc, $TEST_DB, $TEST_SETUP_TOKEN_FILE, $setupTokenBackup) {
     proc_terminate($serverProc);
     proc_close($serverProc);
+    @unlink($TEST_SETUP_TOKEN_FILE);
+    if ($setupTokenBackup !== null) {
+        file_put_contents($TEST_SETUP_TOKEN_FILE, $setupTokenBackup);
+        @chmod($TEST_SETUP_TOKEN_FILE, 0600);
+    }
     @unlink($TEST_DB);
     @unlink($TEST_DB . '-wal');
     @unlink($TEST_DB . '-shm');
@@ -584,8 +594,26 @@ assertSame('nosniff', $r['headers']['x-content-type-options'] ?? null, 'GET /api
 // ─── API: ONBOARDING + SETTINGS ───────────────────────────
 group('Onboarding & Settings');
 
+// First boot generated a setup token beside the DB, owner-only, never served.
+assertTrue(is_file($TEST_SETUP_TOKEN_FILE), 'first boot creates setup-token.txt beside the database');
+$setupToken = is_file($TEST_SETUP_TOKEN_FILE) ? trim((string) file_get_contents($TEST_SETUP_TOKEN_FILE)) : '';
+assertTrue(strlen($setupToken) === 64, 'generated setup token is 64 chars');
+assertSame(0600, fileperms($TEST_SETUP_TOKEN_FILE) & 0777, 'setup-token.txt is 0600');
+$r = req('GET', '/setup-token.txt');
+assertSame(404, $r['status'], 'setup-token.txt is not served');
+assertNotContains($setupToken, $r['body'], 'setup token does not leak over HTTP');
+
 $r = req('POST', '/api/onboarding', ['json' => ['title' => 'Test Blog', 'author' => 'Test Author']]);
+assertSame(403, $r['status'], 'onboarding without a setup token is rejected');
+
+$r = req('POST', '/api/onboarding', ['json' => ['title' => 'Test Blog', 'author' => 'Test Author', 'setup_token' => 'wrong-token']]);
+assertSame(403, $r['status'], 'onboarding with a wrong setup token is rejected');
+
+$r = req('POST', '/api/onboarding', ['json' => ['title' => 'Test Blog', 'author' => 'Test Author', 'setup_token' => $setupToken, 'custom_scripts' => '<script>alert(1)</script>']]);
 assertSame(201, $r['status'], 'POST /api/onboarding returns 201');
+assertSame('', $r['json']['custom_scripts'] ?? null, 'custom_scripts from onboarding input is dropped');
+clearstatcache(true, $TEST_SETUP_TOKEN_FILE);
+assertTrue(!is_file($TEST_SETUP_TOKEN_FILE), 'generated setup-token.txt is removed after setup');
 $token = $r['json']['auth_token'] ?? '';
 assertTrue(is_string($token) && strlen($token) === 64, 'onboarding returns a 64-char auth token');
 assertSame(true, $r['json']['onboarding_complete'] ?? null, 'onboarding_complete is true');
@@ -1357,6 +1385,7 @@ assertSame(404, $r['status'], 'an unknown API path returns 404');
 group('Web Misc');
 
 $onb = viewOnboarding();
+assertContains('name="setup_token"', $onb, 'the onboarding form asks for the setup token');
 assertContains('<h2>Blog Created!</h2>', $onb, 'the result box uses an h2 title');
 assertContains('<h4>Your auth token:</h4>', $onb, 'the token label is an h4');
 assertContains('class="token-usage"', $onb, 'the token note carries the token-usage class');

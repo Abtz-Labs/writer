@@ -20,6 +20,7 @@ if (php_sapi_name() === 'cli-server') {
   if (
     preg_match('/\.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$/i', $uri)
     || preg_match('#/(tests|import)\.php$#i', $uri)
+    || preg_match('#/setup-token\.txt$#i', $uri)
     || str_contains($uri, '/.git')
     || str_contains($uri, '/storage/')
   ) {
@@ -300,6 +301,87 @@ function validIp(mixed $value): ?string
   }
   $ip = trim($value);
   return filter_var($ip, FILTER_VALIDATE_IP) !== false ? $ip : null;
+}
+
+/** Path of the generated first-run setup token, beside the database. */
+function setupTokenFile(): string
+{
+  return dirname(DB_FILE) . '/setup-token.txt';
+}
+
+/**
+ * The expected first-run setup token: WRITER_SETUP_TOKEN when set, otherwise
+ * a generated secret in setup-token.txt beside the database (0600, created
+ * on first boot before setup). Null when no token can be established, in
+ * which case onboarding must fail closed rather than run unauthenticated.
+ */
+function ensureSetupToken(): ?string
+{
+  $env = getenv('WRITER_SETUP_TOKEN');
+  if (is_string($env) && trim($env) !== '') {
+    return trim($env);
+  }
+  $path = setupTokenFile();
+  if (is_file($path)) {
+    $existing = @file_get_contents($path);
+    if (is_string($existing) && trim($existing) !== '') {
+      return trim($existing);
+    }
+  }
+  // Create exclusively so concurrent first boots agree on one token; the
+  // restrictive umask means the file is never briefly world-readable.
+  $oldUmask = umask(0077);
+  $fh = @fopen($path, 'x');
+  umask($oldUmask);
+  if ($fh !== false) {
+    $token = generateToken(32);
+    fwrite($fh, $token . "\n");
+    fclose($fh);
+    @chmod($path, 0600);
+    return $token;
+  }
+  // Lost the creation race (or an empty leftover): wait briefly for the
+  // winner's token, then repair an empty file under lock if needed.
+  for ($i = 0; $i < 20; $i++) {
+    if (is_file($path)) {
+      $existing = @file_get_contents($path);
+      if (is_string($existing) && trim($existing) !== '') {
+        return trim($existing);
+      }
+    }
+    usleep(50_000);
+  }
+  $fh = @fopen($path, 'c+');
+  if ($fh !== false && flock($fh, LOCK_EX | LOCK_NB)) {
+    $existing = stream_get_contents($fh);
+    if (is_string($existing) && trim($existing) !== '') {
+      flock($fh, LOCK_UN);
+      fclose($fh);
+      return trim($existing);
+    }
+    $token = generateToken(32);
+    ftruncate($fh, 0);
+    rewind($fh);
+    fwrite($fh, $token . "\n");
+    fflush($fh);
+    @chmod($path, 0600);
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return $token;
+  }
+  if ($fh !== false) {
+    fclose($fh);
+  }
+  return null;
+}
+
+/** Remove the generated setup token once setup completes (env tokens are the operator's to unset). */
+function clearSetupTokenFile(): void
+{
+  $env = getenv('WRITER_SETUP_TOKEN');
+  if ((!is_string($env) || trim($env) === '') && is_file(setupTokenFile())) {
+    @unlink(setupTokenFile());
+  }
 }
 
 /**
@@ -5166,6 +5248,11 @@ function viewOnboarding(): string
   <div class="box">
     <form id="onboardingForm" method="POST" action="/api/onboarding">
       <div class="field">
+        <label class="label" for="setupToken">Setup Token</label>
+        <input type="password" id="setupToken" name="setup_token" required autocomplete="off" placeholder="Paste the setup token">
+        <p class="hint">Find it in <code>setup-token.txt</code> beside the database file, or in the <code>WRITER_SETUP_TOKEN</code> environment variable if you set one. It proves you control the server, so nobody else can claim this blog first.</p>
+      </div>
+      <div class="field">
         <label class="label" for="title">What is your blog title?</label>
         <input type="text" id="title" name="title" required placeholder="My Awesome Blog">
       </div>
@@ -5234,6 +5321,7 @@ function viewOnboarding(): string
       return;
     }
     const formData = {
+      setup_token: document.getElementById("setupToken").value,
       title: document.getElementById("title").value,
       author: document.getElementById("author").value,
       description: document.getElementById("description").value,
@@ -6664,7 +6752,7 @@ function apiGetDocs(array $m): never
         ['method' => 'GET', 'path' => '/api/posts', 'description' => 'List all posts with pagination', 'query' => ['page' => 'Page number (default: 1)', 'limit' => 'Posts per page (default: 10)'], 'response' => '{ posts: [], pagination: {} }'],
         ['method' => 'GET', 'path' => '/api/posts/:slug', 'description' => 'Get single post by slug', 'response' => 'Post object'],
         ['method' => 'GET', 'path' => '/api/settings', 'description' => 'Get blog settings', 'response' => 'Settings object'],
-        ['method' => 'POST', 'path' => '/api/onboarding', 'description' => 'Complete blog setup (first time only)', 'payload' => ['title' => 'Blog title (required)', 'author' => 'Author name (optional)', 'description' => 'Blog description (optional)'], 'response' => 'Settings with auth token'],
+        ['method' => 'POST', 'path' => '/api/onboarding', 'description' => 'Complete blog setup (first time only)', 'payload' => ['setup_token' => 'First-run setup token (required; setup-token.txt beside the database, or WRITER_SETUP_TOKEN)', 'title' => 'Blog title (required)', 'author' => 'Author name (optional)', 'description' => 'Blog description (optional)'], 'response' => 'Settings with auth token'],
       ],
       'protected' => [
         ['method' => 'POST', 'path' => '/api/posts', 'description' => 'Create a new post', 'header' => 'X-Auth-Token (required)', 'payload' => ['title' => 'Post title (required)', 'body' => 'Post content (required)', 'tags' => 'Array of tags (optional)'], 'inference' => ['slug' => 'Generated from title (lowercase, hyphens)', 'keywords' => 'Extracted from title and body', 'meta_description' => 'First 160 chars of body', 'reading_time' => 'Calculated from word count'], 'response' => 'Created post object'],
@@ -6821,27 +6909,65 @@ function apiOnboarding(array $input): never
   if ($existing !== null && (int) $existing['onboarding_complete'] === 1) {
     jsonResponse(['error' => 'Conflict', 'message' => 'Blog is already configured. Use PUT to update.'], 400);
   }
+  // First-run setup requires proof of server control: the setup token from
+  // WRITER_SETUP_TOKEN or the generated setup-token.txt beside the database.
+  $expected = ensureSetupToken();
+  if ($expected === null || $expected === '') {
+    jsonResponse([
+      'error' => 'Setup Unavailable',
+      'message' => 'Could not establish a setup token. Set WRITER_SETUP_TOKEN or make the database directory writable, then retry.',
+    ], 503);
+  }
+  $provided = $input['setup_token'] ?? $input['setupToken'] ?? '';
+  if (!is_string($provided) || !hash_equals($expected, trim($provided))) {
+    jsonResponse(['error' => 'Forbidden', 'message' => 'Invalid or missing setup token'], 403);
+  }
+  // Hash before taking the write lock so bcrypt does not widen the race.
   $password = $input['password'] ?? '';
+  $passwordHash = jsTruthy($password) ? hashPasswordSecret((string) $password) : '';
   $authToken = generateToken(32);
   $recoveryKey = generateRecoveryKey();
-  $data = [
-    'id' => 'settings',
-    'title' => $title,
-    'author' => $input['author'] ?? '',
-    'description' => $input['description'] ?? '',
-    'custom_scripts' => $input['custom_scripts'] ?? '',
-    'username' => $input['username'] ?? '',
-    'password_hash' => jsTruthy($password) ? hashPasswordSecret((string) $password) : '',
-    'recovery_key_hash' => hashRecoveryKey($recoveryKey),
-    'auth_token' => $authToken,
-    'about' => $existing['about'] ?? '',
-    'csp_script_domains' => $existing['csp_script_domains'] ?? '',
-    'onboarding_complete' => 1,
-    'show_docs' => $existing['show_docs'] ?? 1,
-    'created_at' => $existing['created_at'] ?? isoNow(),
-    'updated_at' => isoNow(),
-  ];
-  settingsSave($data);
+  // Atomic claim: BEGIN IMMEDIATE serializes concurrent first-run requests,
+  // and onboarding_complete is re-checked inside the transaction, so exactly
+  // one setup can win and later attempts conflict instead of overwriting.
+  $db = getDb();
+  $db->exec('BEGIN IMMEDIATE');
+  try {
+    $current = settingsFetch();
+    if ($current !== null && (int) $current['onboarding_complete'] === 1) {
+      $db->exec('ROLLBACK');
+      jsonResponse(['error' => 'Conflict', 'message' => 'Blog is already configured. Use PUT to update.'], 400);
+    }
+    $data = [
+      'id' => 'settings',
+      'title' => $title,
+      'author' => $input['author'] ?? '',
+      'description' => $input['description'] ?? '',
+      // custom_scripts is deliberately not accepted during onboarding: it is
+      // an authenticated settings change, not a first-run input.
+      'custom_scripts' => '',
+      'username' => $input['username'] ?? '',
+      'password_hash' => $passwordHash,
+      'recovery_key_hash' => hashRecoveryKey($recoveryKey),
+      'auth_token' => $authToken,
+      'about' => $current['about'] ?? '',
+      'csp_script_domains' => $current['csp_script_domains'] ?? '',
+      'onboarding_complete' => 1,
+      'show_docs' => $current['show_docs'] ?? 1,
+      'created_at' => $current['created_at'] ?? isoNow(),
+      'updated_at' => isoNow(),
+    ];
+    settingsSave($data);
+    $db->exec('COMMIT');
+  } catch (Throwable $e) {
+    try {
+      $db->exec('ROLLBACK');
+    } catch (Throwable) {
+      // Transaction already ended (e.g. the conflict response above exits).
+    }
+    throw $e;
+  }
+  clearSetupTokenFile();
   clearOGCache('site');
   jsonResponse(array_merge(settingsToJson($data), [
     'message' => 'Blog configured successfully',
@@ -7320,6 +7446,11 @@ bootSession();
 initDatabase();
 
 $settingsRow = settingsFetch();
+if ($settingsRow === null || (int) $settingsRow['onboarding_complete'] !== 1) {
+  // First boot before setup: establish the setup token (env or generated
+  // setup-token.txt) so onboarding can require proof of server control.
+  ensureSetupToken();
+}
 sendSecurityHeaders($settingsRow['csp_script_domains'] ?? null);
 
 dispatch();

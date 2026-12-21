@@ -47,8 +47,12 @@ build step and no package manager.
    by PHP.
 2. Make sure the directory is writable, or point `WRITER_DB_PATH` at a writable
    location (recommended — keep the database outside the web root).
-3. Open it in a browser. The setup screen asks for the blog title, author, and admin
-   credentials. Save the auth token and recovery key it shows — they are shown once.
+3. Open it in a browser. The setup screen asks for a **setup token**, the blog title,
+   author, and admin credentials. The setup token proves you control the server, so
+   nobody else can claim a fresh install first: on first boot Writer generates it in
+   `setup-token.txt` beside the database file (owner-only, `0600`; deleted after setup),
+   or set `WRITER_SETUP_TOKEN` yourself before first run and paste that value instead.
+   Save the auth token and recovery key it shows — they are shown once.
 
 For development (requires [just](https://github.com/casey/just)):
 
@@ -79,6 +83,8 @@ Writer reads these environment variables:
 | -------------------- | ------------------------------ | ---------------------------------------------- |
 | `WRITER_DB_PATH`     | `writer.sqlite` beside the app | Path to the SQLite database file               |
 | `WRITER_TRUST_PROXY` | _(unset)_                      | Which proxy forwarding headers to trust for the login/onboarding rate-limit IP (see below) |
+| `WRITER_SETUP_TOKEN` | generated `setup-token.txt`    | First-run setup token (only needed before onboarding; unset it after setup) |
+| `WRITER_BASE_URL`    | _(unset)_                      | Canonical origin for generated links (e.g. `https://example.com`); pins `baseUrl()` and ignores the Host header |
 
 Example:
 
@@ -175,8 +181,9 @@ For production, serve Writer behind Apache or Nginx with PHP-FPM.
 
 - **Database location.** Keep `writer.sqlite` outside the web root and set
   `WRITER_DB_PATH` in the vhost, `.htaccess` (`SetEnv`), or FastCGI params.
-- **Deny direct file access.** Writer blocks `.sqlite`, `.env` and `.git` paths
-  internally; your web server should enforce it too.
+- **Deny direct file access.** Writer blocks `.sqlite`, `.env`, `.git` and
+  `setup-token.txt` paths internally; your web server should enforce it too
+  (the included `.htaccess` does; add the Nginx rule below).
 - **Do not deploy `tests.php` or `import.php`.** Both are development-only.
 - **Behind Cloudflare** (e.g. geek.abtz.co): set
   `WRITER_TRUST_PROXY=cloudflare` in the vhost/FastCGI params **only if** the
@@ -194,6 +201,7 @@ sensitive files. It needs `mod_rewrite` and `AllowOverride All`.
 ```nginx
 location ~ \.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$ { deny all; }
 location ~ /\.git { deny all; }
+location = /setup-token.txt { return 404; }
 location = /tests.php { return 404; }
 location = /import.php { return 404; }
 
