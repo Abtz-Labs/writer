@@ -180,18 +180,76 @@ function migrateDatabase(): void
 // SECURITY
 // ============================================================================
 
+/**
+ * Validate one csp_script_domains entry as an https origin: exactly
+ * https://host[:port] — no path/query/fragment/userinfo, and no whitespace,
+ * ';', quotes or '*' (anything that could inject extra CSP directives or
+ * widen the source). Returns the normalized origin, or null if invalid.
+ */
+function validCspScriptOrigin(string $entry): ?string
+{
+  if (preg_match('#^https://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?$#i', $entry, $m) !== 1) {
+    return null;
+  }
+  $host = strtolower($m[1]);
+  if (strlen($host) > 253) {
+    return null;
+  }
+  foreach (explode('.', $host) as $label) {
+    if ($label === '' || strlen($label) > 63
+      || preg_match('/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/', $label) !== 1) {
+      return null;
+    }
+  }
+  $port = '';
+  if (($m[2] ?? '') !== '') {
+    $portNum = (int) $m[2];
+    if ($portNum < 1 || $portNum > 65535) {
+      return null;
+    }
+    $port = ':' . $portNum;
+  }
+  return 'https://' . $host . $port;
+}
+
+/**
+ * Parse a comma-separated csp_script_domains value. Empty entries are
+ * ignored. Returns the de-duplicated normalized origins, or null when any
+ * non-empty entry is not a valid https origin (see validCspScriptOrigin).
+ */
+function parseCspScriptDomains(?string $value): ?array
+{
+  $origins = [];
+  foreach (explode(',', $value ?? '') as $entry) {
+    $entry = trim($entry);
+    if ($entry === '') {
+      continue;
+    }
+    $origin = validCspScriptOrigin($entry);
+    if ($origin === null) {
+      return null;
+    }
+    if (!in_array($origin, $origins, true)) {
+      $origins[] = $origin;
+    }
+  }
+  return $origins;
+}
+
 function sendSecurityHeaders(?string $extraDomains = null): void
 {
   $scriptSrc = "'self' 'unsafe-inline' " . ESM_ORIGIN . ' ' . HLJS_ORIGIN;
   $connectSrc = "'self' " . ESM_ORIGIN;
-  if ($extraDomains) {
-    foreach (array_filter(array_map('trim', explode(',', $extraDomains))) as $domain) {
-      $scriptSrc .= ' ' . $domain;
-      $origin = filter_var($domain, FILTER_VALIDATE_URL)
-        ? rtrim(preg_replace('#/.*$#', '', $domain), '/')
-        : $domain;
-      $connectSrc .= ' ' . $origin;
+  // Defense in depth: never concatenate stored values raw into the header.
+  // Entries that fail validation (e.g. legacy rows saved before validation
+  // existed) are dropped one by one instead of reaching the CSP.
+  foreach (explode(',', $extraDomains ?? '') as $entry) {
+    $origin = validCspScriptOrigin(trim($entry));
+    if ($origin === null) {
+      continue;
     }
+    $scriptSrc .= ' ' . $origin;
+    $connectSrc .= ' ' . $origin;
   }
 
   header('X-Content-Type-Options: nosniff');
@@ -205,6 +263,10 @@ function sendSecurityHeaders(?string $extraDomains = null): void
       "connect-src {$connectSrc}; " .
       "img-src 'self' data: https:; " .
       "style-src 'self' 'unsafe-inline'; " .
+      "object-src 'none'; " .
+      "base-uri 'self'; " .
+      "form-action 'self'; " .
+      "frame-ancestors 'none'; " .
       "script-src-attr 'none'"
   );
 }
@@ -6461,7 +6523,7 @@ function viewDocs(): string
 
     <div class="endpoint">
       <h3><span class="method-tag is-get">GET</span> /api/settings</h3>
-      <p>Get blog settings (title, author, description, show_docs). The <code>auth_token</code> field is intentionally omitted.</p>
+      <p>Get public blog settings (title, author, description, about, show_docs, onboarding_complete). Admin-only fields such as <code>custom_scripts</code> and <code>csp_script_domains</code> are returned only with a valid <code>X-Auth-Token</code>; <code>auth_token</code> is never returned.</p>
       <pre><code>curl http://localhost:8080/api/settings</code></pre>
     </div>
 
@@ -6598,9 +6660,9 @@ curl -X POST http://localhost:8080/api/confirm/abc123... \
   "title": "Writer",
   "author": "John Doe",
   "description": "A blog about tech",
+  "about": "About the author",
   "onboarding_complete": true,
-  "show_docs": true,
-  "hasPassword": true
+  "show_docs": true
 }</code></pre>
     </div>
   </div>
@@ -7225,7 +7287,7 @@ function apiGetDocs(array $m): never
         ['method' => 'GET', 'path' => '/api', 'description' => 'API documentation (this endpoint)', 'response' => 'JSON API specification'],
         ['method' => 'GET', 'path' => '/api/posts', 'description' => 'List all posts with pagination', 'query' => ['page' => 'Page number (default: 1)', 'limit' => 'Posts per page (default: 10)'], 'response' => '{ posts: [], pagination: {} }'],
         ['method' => 'GET', 'path' => '/api/posts/:slug', 'description' => 'Get single post by slug', 'response' => 'Post object'],
-        ['method' => 'GET', 'path' => '/api/settings', 'description' => 'Get blog settings', 'response' => 'Settings object'],
+        ['method' => 'GET', 'path' => '/api/settings', 'description' => 'Get public blog settings (full settings with a valid X-Auth-Token)', 'response' => 'Settings object'],
         ['method' => 'POST', 'path' => '/api/onboarding', 'description' => 'Complete blog setup (first time only)', 'payload' => ['setup_token' => 'First-run setup token (required; setup-token.txt beside the database, or WRITER_SETUP_TOKEN)', 'title' => 'Blog title (required)', 'author' => 'Author name (optional)', 'description' => 'Blog description (optional)'], 'response' => 'Settings with auth token'],
       ],
       'protected' => [
@@ -7439,6 +7501,19 @@ function settingsToJson(array $s): array
   ];
 }
 
+/** Settings fields safe to expose to unauthenticated callers. */
+function settingsToPublicJson(array $s): array
+{
+  return [
+    'title' => $s['title'],
+    'author' => $s['author'],
+    'description' => $s['description'],
+    'about' => $s['about'],
+    'show_docs' => (bool) $s['show_docs'],
+    'onboarding_complete' => (bool) $s['onboarding_complete'],
+  ];
+}
+
 function apiGetSettings(array $m): never
 {
   $settings = settingsFetch();
@@ -7448,9 +7523,17 @@ function apiGetSettings(array $m): never
       'message' => 'Blog not configured. Visit /onboarding to set up.',
     ]);
   }
-  $json = settingsToJson($settings);
-  unset($json['auth_token'], $json['username']);
-  jsonResponse($json);
+  // custom_scripts, csp_script_domains, hasPassword, username and timestamps
+  // are admin-only: only a caller presenting the valid auth token gets the
+  // full view (still without auth_token/username). Everyone else — including
+  // a wrong token — gets just the public fields.
+  $token = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? null;
+  if (is_string($token) && $token !== '' && verifyAuthToken($token, $settings)) {
+    $json = settingsToJson($settings);
+    unset($json['auth_token'], $json['username']);
+    jsonResponse($json);
+  }
+  jsonResponse(settingsToPublicJson($settings));
 }
 
 function apiOnboarding(array $input): never
@@ -7570,6 +7653,20 @@ function apiRotateTokenRequest(array $m): never
 function applySettingsUpdate(array $input, array $settings): array
 {
   $has = fn(string $k): bool => array_key_exists($k, $input);
+  if ($has('csp_script_domains')) {
+    // Reject anything that is not a comma-separated list of https origins
+    // before it can be stored and later concatenated into the CSP header.
+    $origins = is_string($input['csp_script_domains'])
+      ? parseCspScriptDomains($input['csp_script_domains'])
+      : null;
+    if ($origins === null) {
+      jsonResponse([
+        'error' => 'Validation Error',
+        'message' => 'csp_script_domains must be a comma-separated list of https origins (e.g. https://www.googletagmanager.com)',
+      ], 400);
+    }
+    $input['csp_script_domains'] = implode(', ', $origins);
+  }
   // Only the fields the caller actually sent are written; credential columns
   // are never part of a settings update, so a stale request cannot undo a
   // concurrent token/password/recovery rotation.

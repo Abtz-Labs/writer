@@ -623,6 +623,12 @@ assertSame(200, $r['status'], 'GET /api/settings returns 200');
 assertTrue(array_key_exists('onboarding_complete', $r['json'] ?? []), 'settings exposes onboarding_complete');
 assertTrue(!array_key_exists('auth_token', $r['json'] ?? []), 'GET /api/settings does not leak auth_token');
 assertTrue(!array_key_exists('username', $r['json'] ?? []), 'GET /api/settings does not leak username');
+assertTrue(!array_key_exists('custom_scripts', $r['json'] ?? []), 'public GET /api/settings does not leak custom_scripts');
+assertTrue(!array_key_exists('csp_script_domains', $r['json'] ?? []), 'public GET /api/settings does not leak csp_script_domains');
+assertTrue(!array_key_exists('hasPassword', $r['json'] ?? []), 'public GET /api/settings does not leak hasPassword');
+$publicKeys = array_keys($r['json'] ?? []);
+sort($publicKeys);
+assertSame(['about', 'author', 'description', 'onboarding_complete', 'show_docs', 'title'], $publicKeys, 'public GET /api/settings returns only the public fields');
 
 $r = req('POST', '/api/onboarding', ['json' => ['title' => 'Again']]);
 assertSame(400, $r['status'], 'second onboarding returns 400 conflict');
@@ -862,6 +868,10 @@ group('CSP Script Domains');
 $r = req('GET', '/');
 $csp = $r['headers']['content-security-policy'] ?? '';
 assertContains("script-src 'self' 'unsafe-inline'", $csp, 'default CSP includes self and unsafe-inline');
+assertContains("object-src 'none'", $csp, "CSP sends object-src 'none'");
+assertContains("base-uri 'self'", $csp, "CSP sends base-uri 'self'");
+assertContains("form-action 'self'", $csp, "CSP sends form-action 'self'");
+assertContains("frame-ancestors 'none'", $csp, "CSP sends frame-ancestors 'none'");
 assertNotContains('googletagmanager.com', $csp, 'default CSP has no extra domains');
 
 $r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => 'https://www.googletagmanager.com, https://www.google-analytics.com']]);
@@ -885,9 +895,68 @@ $r = req('GET', '/');
 $csp = $r['headers']['content-security-policy'] ?? '';
 assertNotContains('https://example.com', $csp, 'CSP resets when cleared');
 
-$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => 'https://cdn.example.com']]);
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => 'https://cdn.example.com', 'custom_scripts' => '<script>/*secret-marker*/</script>']]);
+assertSame('https://cdn.example.com', $r['json']['csp_script_domains'] ?? null, 'PUT returns the persisted csp_script_domains');
+
 $r = req('GET', '/api/settings');
-assertSame('https://cdn.example.com', $r['json']['csp_script_domains'] ?? null, 'csp_script_domains is persisted and returned');
+assertTrue(!array_key_exists('csp_script_domains', $r['json'] ?? []), 'public GET hides csp_script_domains even when set');
+assertTrue(!array_key_exists('custom_scripts', $r['json'] ?? []), 'public GET hides custom_scripts even when set');
+assertTrue(!array_key_exists('hasPassword', $r['json'] ?? []), 'public GET hides hasPassword even when set');
+assertNotContains('secret-marker', $r['body'], 'public GET body contains no custom_scripts content');
+
+$r = req('GET', '/api/settings', ['headers' => ['X-Auth-Token' => 'wrong']]);
+assertTrue(!array_key_exists('csp_script_domains', $r['json'] ?? []), 'GET with a wrong token still gets only public fields');
+
+$r = req('GET', '/api/settings', ['headers' => ['X-Auth-Token' => $token]]);
+assertSame('https://cdn.example.com', $r['json']['csp_script_domains'] ?? null, 'authenticated GET returns csp_script_domains');
+assertTrue(array_key_exists('custom_scripts', $r['json'] ?? []), 'authenticated GET returns custom_scripts');
+assertTrue(!array_key_exists('auth_token', $r['json'] ?? []), 'authenticated GET still omits auth_token');
+
+req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['custom_scripts' => '']]);
+
+// Bad CSP domains are rejected at save time and never persisted.
+foreach ([
+    "https://evil.example.com; script-src 'unsafe-eval'",
+    'https://evil.example.com https://other.example.com',
+    "https://evil.example.com'",
+    'https://evil.example.com"',
+    'https://*.example.com',
+    '*',
+    'http://example.com',
+    'example.com',
+    'https://example.com/path',
+    'https://example.com?x=1',
+    'https://user@example.com',
+    'https://example.com:99999',
+    'https://-bad.example.com',
+    'https://ok.example.com, https://evil.example.com; object-src *',
+] as $bad) {
+    $r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => $bad]]);
+    assertSame(400, $r['status'], "PUT rejects invalid csp_script_domains: $bad");
+}
+$r = req('GET', '/api/settings', ['headers' => ['X-Auth-Token' => $token]]);
+assertSame('https://cdn.example.com', $r['json']['csp_script_domains'] ?? null, 'rejected CSP domains are not persisted');
+$r = req('GET', '/');
+$csp = $r['headers']['content-security-policy'] ?? '';
+assertNotContains('unsafe-eval', $csp, 'CSP header contains no injected unsafe-eval');
+assertNotContains('evil.example.com', $csp, 'CSP header contains no rejected domain');
+
+// A valid origin with a port is accepted and normalized.
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => 'HTTPS://CDN.Example.COM:8443']]);
+assertSame(200, $r['status'], 'PUT accepts an https origin with a port');
+assertSame('https://cdn.example.com:8443', $r['json']['csp_script_domains'] ?? null, 'CSP origin is normalized');
+req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => 'https://cdn.example.com']]);
+
+// Defense in depth: a legacy/invalid stored value is ignored at header
+// build time instead of being concatenated into the CSP.
+getDb()->exec("UPDATE settings SET csp_script_domains = 'https://evil.example.com; script-src ''unsafe-eval'', https://also-ok.example.com, *' WHERE id = 'settings'");
+$r = req('GET', '/');
+$csp = $r['headers']['content-security-policy'] ?? '';
+assertNotContains('unsafe-eval', $csp, 'legacy stored injection does not reach the CSP header');
+assertNotContains('evil.example.com', $csp, 'invalid legacy domain is dropped from the CSP header');
+assertContains('https://also-ok.example.com', $csp, 'valid legacy domain still reaches the CSP header');
+assertContains("object-src 'none'", $csp, 'hardening directives survive a legacy stored value');
+req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['csp_script_domains' => 'https://cdn.example.com']]);
 
 // ─── ONBOARDING RATE LIMIT ────────────────────────────────
 group('Onboarding Rate Limit');
