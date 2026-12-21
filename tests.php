@@ -1,4 +1,13 @@
 <?php
+// CLI-only: this suite is destructive (it creates/deletes test.sqlite and
+// fixture files), so refuse to run under any web SAPI — even if the web
+// server is misconfigured to execute tests.php directly and neither the
+// cli-server guard in index.php nor .htaccess gets a chance to block it.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(404);
+    exit('Not Found');
+}
+
 /**
  * Writer Test Suite
  * Run: php tests.php
@@ -338,6 +347,124 @@ if ($envBackup === null) {
 
 $r = req('GET', '/storage/data/posts.json');
 assertSame(404, $r['status'], 'storage/data is not served');
+
+// Exposed-file blocklist: create each fixture for real so a 404 proves the
+// guard blocked an existing file, not merely that the file was absent.
+// Existing files are backed up and restored.
+$guardFixtures = [
+    // [relative path, label]
+    ['writer.sqlite-journal', 'a sqlite journal sidecar is not served'],
+    ['guard-test.zip', 'a zip archive is not served'],
+    ['guard-test.tar.gz', 'a tar.gz archive is not served'],
+    ['docs/guard-test.json', 'a json file under docs/ is not served'],
+    ['docs/guard-test.md', 'a markdown file under docs/ is not served'],
+    ['.env.local', '.env.local is not served'],
+    ['.env.production', '.env.production is not served'],
+    ['guard-test.php~', 'an editor backup (~) is not served'],
+    ['guard-test.php.swp', 'a vim swap file (.swp) is not served'],
+    ['guard-test.php.orig', 'a merge leftover (.orig) is not served'],
+    ['bare.config.json', 'bare.config.json is not served'],
+];
+foreach ($guardFixtures as [$rel, $label]) {
+    $abs = __DIR__ . '/' . $rel;
+    $backup = is_file($abs) ? file_get_contents($abs) : null;
+    file_put_contents($abs, 'guard-fixture');
+    $r = req('GET', '/' . $rel);
+    assertSame(404, $r['status'], $label);
+    assertNotContains('guard-fixture', $r['body'], $label . ' (body withheld)');
+    if ($backup === null) {
+        unlink($abs);
+    } else {
+        file_put_contents($abs, $backup);
+    }
+}
+
+// A real docs file and the real .htaccess are blocked too.
+$r = req('GET', '/docs/SPEC.md');
+assertSame(404, $r['status'], 'docs/SPEC.md is not served');
+$r = req('GET', '/.htaccess');
+assertSame(404, $r['status'], '.htaccess is not served');
+
+// storage/data with a real file in place (dirs created only if absent).
+$storageCreated = [];
+foreach ([__DIR__ . '/storage', __DIR__ . '/storage/data'] as $dir) {
+    if (!is_dir($dir)) {
+        mkdir($dir);
+        $storageCreated[] = $dir;
+    }
+}
+$storageFixture = __DIR__ . '/storage/data/guard-test.json';
+$storageBackup = is_file($storageFixture) ? file_get_contents($storageFixture) : null;
+file_put_contents($storageFixture, 'guard-fixture');
+$r = req('GET', '/storage/data/guard-test.json');
+assertSame(404, $r['status'], 'a json file under storage/ is not served');
+assertNotContains('guard-fixture', $r['body'], 'storage json body is withheld');
+if ($storageBackup === null) {
+    unlink($storageFixture);
+} else {
+    file_put_contents($storageFixture, $storageBackup);
+}
+foreach (array_reverse($storageCreated) as $dir) {
+    @rmdir($dir);
+}
+
+// Static assets that must keep working.
+$r = req('HEAD', '/assets/fonts/DejaVuSans.ttf');
+assertSame(200, $r['status'], 'assets/fonts still serves');
+
+$ogGuardDir = __DIR__ . '/og-images';
+$ogGuardDirCreated = !is_dir($ogGuardDir);
+if ($ogGuardDirCreated) {
+    mkdir($ogGuardDir);
+}
+$ogGuardFixture = $ogGuardDir . '/guard-test.png';
+$ogGuardBackup = is_file($ogGuardFixture) ? file_get_contents($ogGuardFixture) : null;
+file_put_contents($ogGuardFixture, 'guard-png');
+$r = req('GET', '/og-images/guard-test.png');
+assertSame(200, $r['status'], 'og-images still serves');
+assertSame('guard-png', $r['body'], 'og-images body is served intact');
+if ($ogGuardBackup === null) {
+    unlink($ogGuardFixture);
+} else {
+    file_put_contents($ogGuardFixture, $ogGuardBackup);
+}
+if ($ogGuardDirCreated) {
+    @rmdir($ogGuardDir);
+}
+
+// tests.php refuses to run under a web SAPI even when served directly,
+// with no index.php router guard in front of it.
+$directProc = proc_open(
+    sprintf('exec php -S localhost:8092 -t %s', escapeshellarg(__DIR__)),
+    [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+    $directPipes
+);
+if (!$directProc) {
+    fail('direct-serve test server starts');
+} else {
+    $directReady = false;
+    for ($i = 0; $i < 50; $i++) {
+        $sock = @fsockopen('localhost', 8092, $errno, $errstr, 0.1);
+        if ($sock) {
+            fclose($sock);
+            $directReady = true;
+            break;
+        }
+        usleep(100_000);
+    }
+    if (!$directReady) {
+        fail('direct-serve test server becomes ready');
+    } else {
+        $savedBase = $BASE;
+        $BASE = 'http://localhost:8092';
+        $r = req('GET', '/tests.php');
+        $BASE = $savedBase;
+        assertSame(404, $r['status'], 'tests.php exits 404 under a web SAPI');
+        assertSame('Not Found', $r['body'], 'tests.php does not run the suite over HTTP');
+    }
+    proc_terminate($directProc);
+    proc_close($directProc);
+}
 
 // ─── SCHEMA MIGRATIONS ─────────────────────────────────────
 group('Schema Migrations');

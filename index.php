@@ -16,13 +16,30 @@
 
 if (php_sapi_name() === 'cli-server') {
   $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?: '/';
-  // Sensitive files: never served (mirrors .htaccess)
+  // Match on the decoded path so %2e/%2f encodings cannot slip past;
+  // static serving below still uses the raw $uri.
+  $path = rawurldecode($uri);
+  // Sensitive files: never served (mirrors .htaccess). Static assets
+  // that must keep working (assets/fonts/*.ttf, og-images/*.png) match
+  // none of these patterns.
   if (
-    preg_match('/\.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$/i', $uri)
-    || preg_match('#/(tests|import)\.php$#i', $uri)
-    || preg_match('#/setup-token\.txt$#i', $uri)
-    || str_contains($uri, '/.git')
-    || str_contains($uri, '/storage/')
+    // Database files and their WAL/SHM/journal sidecars
+    preg_match('/\.(sqlite3?|db)(-(wal|shm|journal))?$/i', $path)
+    // Dumps, backups, logs, archives, editor leftovers
+    || preg_match('/\.(sql|bak|bkp|log|zip|tar\.gz|tgz|swp|swo|orig)$/i', $path)
+    || str_ends_with($path, '~')
+    // Dotfiles/dot-dirs anywhere: .env, .env.local, .htaccess, .git/...
+    || preg_match('#(^|/)\.#', $path)
+    // Prefixed env files: foo.env, foo.env.production
+    || preg_match('/\.env(\..*)?$/i', $path)
+    || preg_match('#/(tests|import)\.php$#i', $path)
+    || preg_match('#/setup-token\.txt$#i', $path)
+    // Importer source data is never public
+    || preg_match('#/storage/#i', $path)
+    // Docs/data files (the /docs page itself has no extension and is fine)
+    || preg_match('#(^|/)(storage|docs)/.*\.(json|md)$#i', $path)
+    // Deploy config (bare.config.json lists servers/webroots)
+    || preg_match('#(^|/)[^/]*\.config\.json$#i', $path)
   ) {
     http_response_code(404);
     echo 'Not Found';
