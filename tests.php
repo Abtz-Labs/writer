@@ -779,7 +779,8 @@ group('Settings API');
 $r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Renamed Blog', 'about' => 'About text', 'description' => 'Desc', 'show_docs' => false]]);
 assertSame(200, $r['status'], 'PUT /api/settings returns 200');
 assertSame('Renamed Blog', $r['json']['title'] ?? null, 'PUT returns the updated title');
-assertTrue(array_key_exists('auth_token', $r['json'] ?? []), 'PUT /api/settings returns auth_token (parity)');
+assertTrue(!array_key_exists('auth_token', $r['json'] ?? []), 'PUT /api/settings does not return the auth token or its hash');
+assertNotContains($token, $r['body'], 'PUT /api/settings body contains no raw auth token');
 
 $r = req('GET', '/api/settings');
 assertSame('Renamed Blog', $r['json']['title'] ?? null, 'title persisted');
@@ -1254,7 +1255,9 @@ assertContains('id="editForm"', $r['body'], 'panel includes the edit form');
 assertContains('id="tiptap-editor"', $r['body'], 'panel includes the Tiptap mount point');
 assertContains('esm.sh/@tiptap/core@2.11.7', $r['body'], 'panel loads Tiptap from the CDN');
 assertContains('esm.sh/turndown@7.2.4', $r['body'], 'panel loads Turndown from the CDN');
-assertContains('const authToken = ' . json_encode($token) . ';', $r['body'], 'panel embeds the auth token for the editor');
+assertNotContains($token, $r['body'], 'panel HTML contains no raw auth token');
+assertContains('X-CSRF-Token', $r['body'], 'panel editor authenticates via session + CSRF header');
+assertContains('no-store', $r['headers']['cache-control'] ?? '', 'panel sends Cache-Control: no-store');
 
 $r = req('GET', '/panel?q=published', ['cookie' => $jar]);
 assertSame(200, $r['status'], 'panel search returns 200');
@@ -1442,5 +1445,81 @@ if (!is_file($importScript) || !is_file($importSource)) {
     @unlink($importDb . '-wal');
     @unlink($importDb . '-shm');
 }
+
+// ─── AUTH TOKEN HASH AT REST ──────────────────────────────
+group('Auth Token Hash At Rest');
+
+// Only sha256(raw token) is persisted; the raw token still authenticates.
+$stored = getDb()->query("SELECT auth_token FROM settings WHERE id = 'settings'")->fetchColumn();
+assertSame('sha256:' . hash('sha256', $token), $stored, 'DB stores sha256(auth_token), prefixed');
+assertTrue($stored !== $token, 'DB does not store the raw auth token');
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['description' => 'Desc']]);
+assertSame(200, $r['status'], 'API token auth still works against the stored hash');
+assertNotContains($stored, $r['body'], 'settings response contains no token hash');
+$r = req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $stored], 'json' => ['title' => 'Hash As Token', 'body' => 'x']]);
+assertSame(401, $r['status'], 'the stored hash itself is not a usable token');
+
+// custom_scripts run on public pages only, never on auth pages; no raw
+// token in admin HTML; authenticated pages are no-store.
+req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['custom_scripts' => '<script>window.__wtestCustom = 1;</script>']]);
+$login = webLogin('panel-pass', 'editor', '198.51.100.40');
+assertSame(302, $login['post']['status'], 'password login works with a hashed token at rest');
+$jar = $login['jar'];
+$r = req('GET', '/', ['cookie' => $jar]);
+assertContains('__wtestCustom', $r['body'], 'custom_scripts still render on the public home page');
+$r = req('GET', '/panel', ['cookie' => $jar]);
+assertSame(200, $r['status'], 'panel loads for the session');
+assertNotContains('__wtestCustom', $r['body'], 'custom_scripts are not rendered on /panel');
+assertNotContains($token, $r['body'], 'panel HTML has no raw auth token');
+assertContains('no-store', $r['headers']['cache-control'] ?? '', '/panel sends Cache-Control: no-store');
+$r = req('GET', '/settings', ['cookie' => $jar]);
+assertSame(200, $r['status'], 'settings loads for the session');
+assertNotContains('<script>window.__wtestCustom', $r['body'], 'custom_scripts are not executed on /settings (escaped textarea only)');
+assertNotContains($token, $r['body'], 'settings HTML has no raw auth token');
+assertContains('X-CSRF-Token', $r['body'], 'settings JS authenticates via session + CSRF header');
+assertContains('no-store', $r['headers']['cache-control'] ?? '', '/settings sends Cache-Control: no-store');
+$csrf = csrfFrom($r['body']);
+assertTrue($csrf !== '', 'settings page embeds a CSRF token for the API calls');
+$r = req('GET', '/login');
+assertNotContains('__wtestCustom', $r['body'], 'custom_scripts are not rendered on /login');
+assertContains('no-store', $r['headers']['cache-control'] ?? '', '/login sends Cache-Control: no-store');
+
+// Session cookie + CSRF header can mutate; session alone cannot.
+$r = req('PUT', '/api/settings', ['cookie' => $jar, 'headers' => ['X-CSRF-Token' => $csrf], 'json' => ['title' => 'Session CSRF Blog', 'custom_scripts' => '']]);
+assertSame(200, $r['status'], 'session + CSRF mutation succeeds');
+assertSame('Session CSRF Blog', $r['json']['title'] ?? null, 'session + CSRF mutation persisted');
+$r = req('PUT', '/api/settings', ['cookie' => $jar, 'json' => ['title' => 'No CSRF Blog']]);
+assertSame(403, $r['status'], 'session mutation without CSRF is rejected');
+$r = req('GET', '/api/settings');
+assertSame('Session CSRF Blog', $r['json']['title'] ?? null, 'rejected mutation did not persist');
+$r = req('POST', '/api/posts', ['cookie' => $jar, 'headers' => ['X-CSRF-Token' => $csrf], 'json' => ['title' => 'Session Post', 'body' => 'via session']]);
+assertSame(201, $r['status'], 'session + CSRF can create a post');
+$r = req('POST', '/api/posts', ['cookie' => $jar, 'json' => ['title' => 'No CSRF Post', 'body' => 'x']]);
+assertSame(403, $r['status'], 'session post creation without CSRF is rejected');
+$r = req('GET', '/api/posts/session-post', ['cookie' => $jar]);
+assertSame(200, $r['status'], 'session cookie alone can read a draft (panel editor)');
+
+// Legacy plaintext token: still authenticates, then upgrades to the hash.
+$legacyToken = bin2hex(random_bytes(32));
+getDb()->prepare("UPDATE settings SET auth_token = ? WHERE id = 'settings'")->execute([$legacyToken]);
+$r = req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $legacyToken], 'json' => ['title' => 'Legacy Token Post', 'body' => 'x']]);
+assertSame(201, $r['status'], 'a legacy plaintext token still authenticates');
+$stored = getDb()->query("SELECT auth_token FROM settings WHERE id = 'settings'")->fetchColumn();
+assertSame('sha256:' . hash('sha256', $legacyToken), $stored, 'legacy token is upgraded to its hash on use');
+$r = req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $legacyToken], 'json' => ['title' => 'Legacy Token Post 2', 'body' => 'x']]);
+assertSame(201, $r['status'], 'the same token still authenticates after the upgrade');
+$token = $legacyToken;
+
+// Legacy plaintext + password login: upgraded, session carries no raw token.
+$legacyToken = bin2hex(random_bytes(32));
+getDb()->prepare("UPDATE settings SET auth_token = ? WHERE id = 'settings'")->execute([$legacyToken]);
+$login = webLogin('panel-pass', 'editor', '198.51.100.41');
+assertSame(302, $login['post']['status'], 'password login works with a legacy plaintext token row');
+$stored = getDb()->query("SELECT auth_token FROM settings WHERE id = 'settings'")->fetchColumn();
+assertSame('sha256:' . hash('sha256', $legacyToken), $stored, 'password login upgrades the legacy token row');
+$r = req('GET', '/panel', ['cookie' => $login['jar']]);
+assertSame(200, $r['status'], 'panel loads after the legacy upgrade');
+assertNotContains($legacyToken, $r['body'], 'panel HTML has no legacy raw token');
+$token = $legacyToken;
 
 summary();
