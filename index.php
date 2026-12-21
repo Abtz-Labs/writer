@@ -1033,16 +1033,19 @@ function inferMetadata(string $title, string $body): array
 
 function firstImageFromBody(string $body, string $cover = ''): string
 {
+  $safeCover = safeCoverImageUrl($cover);
   if ($body === '') {
-    return $cover;
+    return $safeCover;
   }
   if (preg_match('/!\[.*?\]\((.*?)(?:\s+["\'].*?["\'])?\)/', $body, $m)) {
-    return $m[1];
+    $candidate = safeCoverImageUrl($m[1]);
+    return $candidate !== '' ? $candidate : $safeCover;
   }
   if (preg_match('/<img[^>]+src=["\']([^"\']+)["\']/i', $body, $m)) {
-    return $m[1];
+    $candidate = safeCoverImageUrl($m[1]);
+    return $candidate !== '' ? $candidate : $safeCover;
   }
-  return $cover;
+  return $safeCover;
 }
 
 // ============================================================================
@@ -1757,6 +1760,12 @@ function stripNonGistScripts(string $html): string
       if (!preg_match('#</script\s*>\s*$#i', $tag)) {
         return '';
       }
+      // A script with duplicate src attributes is ambiguous (parsers and
+      // filters can disagree on which one wins): reject it outright.
+      $openTag = substr($tag, 0, (int) strpos($tag, '>') + 1);
+      if (preg_match_all('/\bsrc\s*=/i', $openTag) !== 1) {
+        return '';
+      }
       if (!preg_match('/\bsrc\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i', $tag, $s)) {
         return '';
       }
@@ -1767,12 +1776,7 @@ function stripNonGistScripts(string $html): string
       if ($src === '') {
         $src = $s[3] ?? '';
       }
-      $url = parse_url($src);
-      if (
-        is_array($url)
-        && strtolower($url['scheme'] ?? '') === 'https'
-        && strtolower($url['host'] ?? '') === GIST_DOMAIN
-      ) {
+      if (isGistScriptUrl(html_entity_decode(trim($src), ENT_QUOTES | ENT_HTML5, 'UTF-8'))) {
         return $tag;
       }
       return '';
@@ -1784,7 +1788,7 @@ function stripNonGistScripts(string $html): string
 function xssWhiteList(): array
 {
   return [
-    'a' => ['target', 'href', 'title'],
+    'a' => ['target', 'href', 'title', 'rel'],
     'abbr' => ['title'],
     'address' => [],
     'area' => ['shape', 'coords', 'href', 'alt'],
@@ -1863,7 +1867,9 @@ function xssEscapeHtml(string $s): string
 
 function xssEscapeAttrValue(string $str): string
 {
-  return xssEscapeHtml(str_replace('"', '&quot;', $str));
+  // Escape & first so a decoded entity (e.g. &#106;) cannot be re-decoded
+  // by the browser into a character the scheme check never saw.
+  return xssEscapeHtml(str_replace(['&', '"'], ['&amp;', '&quot;'], $str));
 }
 
 function xssClearNonPrintable(string $str): string
@@ -1873,46 +1879,91 @@ function xssClearNonPrintable(string $str): string
 
 function xssFriendlyAttrValue(string $str): string
 {
-  $str = str_replace('&quot;', '"', $str);
-  $str = preg_replace_callback('/&#([a-zA-Z0-9]*);?/i', function ($m) {
-    $code = $m[1];
-    if ($code !== '' && ($code[0] === 'x' || $code[0] === 'X')) {
-      return mb_chr((int) hexdec(substr($code, 1)), 'UTF-8');
-    }
-    return mb_chr((int) $code, 'UTF-8');
-  }, $str);
-  $str = preg_replace('/&colon;?/i', ':', $str);
-  $str = preg_replace('/&newline;?/i', ' ', $str);
+  // Decode entities the way the browser will (&sol;, &Tab;, &colon;,
+  // &#106;, &quot;, ...) so the checks below see the real value. Output
+  // re-escapes &, so double-encoded input stays inert literal text.
+  $str = html_entity_decode($str, ENT_QUOTES | ENT_HTML5, 'UTF-8');
   return xssClearNonPrintable($str);
+}
+
+/** Strict gist embed URL: https://gist.github.com/<user>/<hex-id>.js[?query] */
+function isGistScriptUrl(string $url): bool
+{
+  return preg_match(
+    '#^https://' . preg_quote(GIST_DOMAIN, '#') . '/[A-Za-z0-9_-]+/[a-f0-9]+\.js(?:\?[A-Za-z0-9._~!$&\'()*+,;=:@%/-]*)?$#i',
+    trim($url)
+  ) === 1;
+}
+
+/**
+ * URL scheme policy for href/src/poster/cite values (already entity-decoded
+ * and trimmed). http(s) everywhere; mailto/tel/ftp only on href; data: only
+ * as a raster image on <img src> (never svg+xml, never on a link); relative
+ * URLs allowed, protocol-relative // rejected, as is any backslash (which
+ * browsers treat as / in special-scheme URLs, so /\ and \/ cannot sneak
+ * past), whitespace, quote or angle bracket.
+ */
+function xssIsSafeUrl(string $tag, string $name, string $value): bool
+{
+  if ($value === '' || preg_match('/[\s\x00-\x1f\x7f"<>`\\\\]/', $value)) {
+    return false;
+  }
+  if (preg_match('/^([a-zA-Z][a-zA-Z0-9+.\-]*):/', $value, $m)) {
+    $scheme = strtolower($m[1]);
+    if ($scheme === 'http' || $scheme === 'https') {
+      return preg_match('#^https?://[^/?\#]#i', $value) === 1;
+    }
+    if ($scheme === 'data') {
+      return $tag === 'img' && $name === 'src'
+        && preg_match('#^data:image/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)(?:;base64)?,#i', $value) === 1;
+    }
+    if ($name === 'href' && ($scheme === 'mailto' || $scheme === 'tel')) {
+      return strlen($value) > strlen($scheme) + 1;
+    }
+    if ($name === 'href' && $scheme === 'ftp') {
+      return preg_match('#^ftp://[^/?\#]#i', $value) === 1;
+    }
+    return false;
+  }
+  // No scheme: relative URL, fragment or query.
+  return !str_starts_with($value, '//');
+}
+
+/**
+ * Validated cover/first-image URL, or '' when the scheme is not allowed.
+ * Same policy as <img src>: http(s), relative, or raster data:image.
+ * Applied at save time (validatePostInput) and again at render time so
+ * rows stored before this check cannot smuggle javascript:/data:svg.
+ */
+function safeCoverImageUrl(string $url): string
+{
+  $url = trim(html_entity_decode(trim($url), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+  return xssIsSafeUrl('img', 'src', $url) ? $url : '';
 }
 
 function xssSafeAttrValue(string $tag, string $name, string $value): string
 {
+  $value = trim(xssFriendlyAttrValue($value));
   if ($tag === 'script' && $name === 'src') {
-    $url = parse_url($value);
-    if ($url !== false && ($url['host'] ?? '') === GIST_DOMAIN && ($url['scheme'] ?? '') === 'https') {
-      return $value;
-    }
-    return '';
+    // Gist embeds only, strict shape, escaped like every other attribute.
+    return isGistScriptUrl($value) ? xssEscapeAttrValue($value) : '';
   }
-  $value = xssFriendlyAttrValue($value);
-  if ($name === 'href' || $name === 'src') {
-    $value = trim($value);
-    if ($value === '#') {
-      return '#';
+  if ($name === 'href' || $name === 'src' || $name === 'poster' || $name === 'cite') {
+    return xssIsSafeUrl($tag, $name, $value) ? xssEscapeAttrValue($value) : '';
+  }
+  if ($name === 'target') {
+    $target = strtolower($value);
+    return in_array($target, ['_blank', '_self', '_parent', '_top'], true) ? $target : '';
+  }
+  if ($name === 'rel') {
+    $tokens = [];
+    foreach (preg_split('/\s+/', strtolower($value)) ?: [] as $token) {
+      // 'opener' is never kept; _blank handling adds noopener/noreferrer.
+      if ($token !== '' && $token !== 'opener' && preg_match('/^[a-z0-9\-]+$/', $token) && !in_array($token, $tokens, true)) {
+        $tokens[] = $token;
+      }
     }
-    $ok = substr($value, 0, 7) === 'http://'
-      || substr($value, 0, 8) === 'https://'
-      || substr($value, 0, 7) === 'mailto:'
-      || substr($value, 0, 4) === 'tel:'
-      || substr($value, 0, 11) === 'data:image/'
-      || substr($value, 0, 6) === 'ftp://'
-      || substr($value, 0, 2) === './'
-      || substr($value, 0, 3) === '../'
-      || (isset($value[0]) && ($value[0] === '#' || $value[0] === '/'));
-    if (!$ok) {
-      return '';
-    }
+    return xssEscapeAttrValue(implode(' ', $tokens));
   }
   return xssEscapeAttrValue($value);
 }
@@ -2006,11 +2057,16 @@ function xssParseAttr(string $html, callable $onAttr): string
   $tmpName = false;
   $len = strlen($html);
 
-  $addAttr = function (string $name, string $value = '') use (&$retAttrs, $onAttr): void {
+  $seenAttrs = [];
+  $addAttr = function (string $name, string $value = '') use (&$retAttrs, &$seenAttrs, $onAttr): void {
     $name = strtolower(preg_replace('/[^a-zA-Z0-9\\\\_:.\-]/i', '', trim($name)));
-    if ($name === '') {
+    if ($name === '' || isset($seenAttrs[$name])) {
+      // Duplicate attribute: reject it. Browsers honour the first one,
+      // so keeping a later duplicate would let filters and parsers
+      // disagree about e.g. which src/href is live.
       return;
     }
+    $seenAttrs[$name] = true;
     $ret = $onAttr($name, $value);
     if ($ret !== null && $ret !== '') {
       $retAttrs[] = $ret;
@@ -2160,13 +2216,32 @@ function xssFilter(string $html): string
     }
     $attrs = xssGetAttrs($tagHtml);
     $whiteAttrList = $whiteList[$tag];
-    $attrsHtml = xssParseAttr($attrs['html'], function (string $name, string $value) use ($tag, $whiteAttrList) {
+    $keptAttrs = [];
+    xssParseAttr($attrs['html'], function (string $name, string $value) use ($tag, $whiteAttrList, &$keptAttrs) {
       if (!in_array($name, $whiteAttrList, true)) {
         return null;
       }
       $value = xssSafeAttrValue($tag, $name, $value);
-      return $value !== '' ? $name . '="' . $value . '"' : $name;
+      if ($value === '' && in_array($name, ['href', 'src', 'poster', 'cite', 'target', 'rel'], true)) {
+        return null; // invalid URL/target/rel: drop the attribute entirely
+      }
+      $keptAttrs[$name] = $value;
+      return null;
     });
+    if ($tag === 'a' && ($keptAttrs['target'] ?? '') === '_blank') {
+      $relTokens = array_values(array_filter(explode(' ', $keptAttrs['rel'] ?? '')));
+      foreach (['noopener', 'noreferrer'] as $required) {
+        if (!in_array($required, $relTokens, true)) {
+          $relTokens[] = $required;
+        }
+      }
+      $keptAttrs['rel'] = implode(' ', $relTokens);
+    }
+    $attrParts = [];
+    foreach ($keptAttrs as $name => $value) {
+      $attrParts[] = $value !== '' ? $name . '="' . $value . '"' : $name;
+    }
+    $attrsHtml = implode(' ', $attrParts);
     $out = '<' . $tag;
     if ($attrsHtml !== '') {
       $out .= ' ' . $attrsHtml;
@@ -5683,8 +5758,9 @@ function viewPost(array $d): string
   if (!empty($d['isAuthenticated'])) {
     $out .= '<a href="/panel?slug=' . h($post['slug']) . '" class="edit-post-link">Edit &rarr;</a>';
   }
-  if (jsTruthy($post['cover_image'])) {
-    $out .= '<figure class="post-cover-image"><img src="' . h($post['cover_image']) . '" alt="' . h($post['title']) . '" /></figure>';
+  $coverImage = safeCoverImageUrl((string) ($post['cover_image'] ?? ''));
+  if ($coverImage !== '') {
+    $out .= '<figure class="post-cover-image"><img src="' . h($coverImage) . '" alt="' . h($post['title']) . '" /></figure>';
   }
   $out .= '<header><h1 class="post-detail-title">' . h($post['title']) . '</h1><div class="post-detail-meta"><div class="author-detail">';
   if (jsTruthy($author)) {
@@ -7991,6 +8067,12 @@ function validatePostInput(array $data, bool $isUpdate = false): array
     $errors[] = 'Status must be either "draft" or "published"';
   }
 
+  if ($has('cover_image') && $data['cover_image'] !== null && $data['cover_image'] !== '') {
+    if (!is_string($data['cover_image']) || safeCoverImageUrl($data['cover_image']) === '') {
+      $errors[] = 'cover_image must be an http(s), relative, or raster data:image URL';
+    }
+  }
+
   if ($has('published_at') && $data['published_at'] !== null) {
     $v = $data['published_at'];
     if (!is_string($v) || strtotime($v) === false) {
@@ -8054,7 +8136,7 @@ function apiCreatePost(array $input): never
     'title' => $title,
     'slug' => uniqueSlugFromDb($inferred['slug']),
     'body' => $body,
-    'cover_image' => jsTruthy($input['cover_image'] ?? null) ? (string) $input['cover_image'] : '',
+    'cover_image' => is_string($input['cover_image'] ?? null) ? safeCoverImageUrl($input['cover_image']) : '',
     'excerpt' => $inferred['excerpt'],
     'keywords' => $inferred['keywords'],
     'meta_description' => $inferred['meta_description'],
@@ -8103,7 +8185,7 @@ function apiUpdatePost(string $slug, array $input): never
   $updated['slug'] = $newSlug;
   $updated['body'] = $processedBody;
   if ($has('cover_image')) {
-    $updated['cover_image'] = jsTruthy($input['cover_image']) ? (string) $input['cover_image'] : '';
+    $updated['cover_image'] = is_string($input['cover_image']) ? safeCoverImageUrl($input['cover_image']) : '';
   }
   $regenerate = jsTruthy($bodyInput);
   $updated['excerpt'] = $regenerate ? generateExcerpt($processedBody) : $post['excerpt'];
