@@ -268,7 +268,16 @@ function webLogin(string $password, string $user = 'admin', string $ip = ''): ar
         'headers' => $headers,
         'form' => ['_csrf' => $csrf, 'username' => $user, 'password' => $password],
     ]);
-    return ['jar' => $jar, 'csrf' => $csrf, 'get' => $get, 'post' => $post];
+    // Note: the CSRF token rotates on login, so $csrf is the pre-login token;
+    // use freshCsrf($jar) for authenticated form posts.
+    return ['jar' => $jar, 'csrf' => $csrf, 'preCsrf' => $csrf, 'get' => $get, 'post' => $post];
+}
+
+/** Current (post-login) CSRF token from an authenticated page. */
+function freshCsrf(string $jar): string
+{
+    $page = req('GET', '/settings', ['cookie' => $jar]);
+    return csrfFrom($page['body']);
 }
 
 function summary(): never
@@ -793,7 +802,30 @@ assertSame(403, $r['status'], 'onboarding without a setup token is rejected');
 $r = req('POST', '/api/onboarding', ['json' => ['title' => 'Test Blog', 'author' => 'Test Author', 'setup_token' => 'wrong-token']]);
 assertSame(403, $r['status'], 'onboarding with a wrong setup token is rejected');
 
-$r = req('POST', '/api/onboarding', ['json' => ['title' => 'Test Blog', 'author' => 'Test Author', 'setup_token' => $setupToken, 'custom_scripts' => '<script>alert(1)</script>']]);
+// Validation: every attempt uses the valid setup token so it reaches field
+// validation; reset the rate-limit bucket between batches (same REMOTE_ADDR).
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'onboarding'");
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => 'T', 'password' => 'long-enough']]);
+assertSame(400, $r['status'], 'onboarding without a username returns 400');
+assertContains('Username is required', $r['json']['message'] ?? '', 'missing username is reported');
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => 'T', 'username' => 'admin']]);
+assertSame(400, $r['status'], 'onboarding without a password returns 400');
+assertContains('Password is required', $r['json']['message'] ?? '', 'missing password is reported');
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => 'T', 'username' => 'admin', 'password' => 'short']]);
+assertSame(400, $r['status'], 'onboarding with a short password returns 400');
+assertContains('at least 8 characters', $r['json']['message'] ?? '', 'short password is reported');
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => 'T', 'username' => 'admin', 'password' => ['x']]]);
+assertSame(400, $r['status'], 'onboarding with an array password returns 400 (not "Array")');
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'onboarding'");
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => ['T'], 'username' => 'admin', 'password' => 'long-enough']]);
+assertSame(400, $r['status'], 'onboarding with an array title returns 400');
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => str_repeat('a', 201), 'username' => 'admin', 'password' => 'long-enough']]);
+assertSame(400, $r['status'], 'onboarding with an overlong title returns 400');
+$r = req('POST', '/api/onboarding', ['json' => ['setup_token' => $setupToken, 'title' => 'T', 'author' => ['A'], 'username' => 'admin', 'password' => 'long-enough']]);
+assertSame(400, $r['status'], 'onboarding with an array author returns 400');
+
+getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'onboarding'");
+$r = req('POST', '/api/onboarding', ['json' => ['title' => 'Test Blog', 'author' => 'Test Author', 'username' => 'admin', 'password' => 'onboarding-pass', 'setup_token' => $setupToken, 'custom_scripts' => '<script>alert(1)</script>']]);
 assertSame(201, $r['status'], 'POST /api/onboarding returns 201');
 assertSame('', $r['json']['custom_scripts'] ?? null, 'custom_scripts from onboarding input is dropped');
 clearstatcache(true, $TEST_SETUP_TOKEN_FILE);
@@ -814,7 +846,7 @@ $publicKeys = array_keys($r['json'] ?? []);
 sort($publicKeys);
 assertSame(['about', 'author', 'description', 'onboarding_complete', 'show_docs', 'title'], $publicKeys, 'public GET /api/settings returns only the public fields');
 
-$r = req('POST', '/api/onboarding', ['json' => ['title' => 'Again']]);
+$r = req('POST', '/api/onboarding', ['json' => ['title' => 'Again', 'username' => 'admin', 'password' => 'long-enough']]);
 assertSame(400, $r['status'], 'second onboarding returns 400 conflict');
 assertContains('already configured', $r['json']['message'] ?? '', 'conflict message is clear');
 
@@ -1015,7 +1047,7 @@ settingsUpdateColumns([
 assertTrue(settingsUpdateColumns(['title' => 'Stale Title']), 'stale settings save succeeds');
 $afterStale = settingsFetch();
 assertSame('Stale Title', $afterStale['title'], 'stale save writes its own column');
-assertSame($rotatedToken, $afterStale['auth_token'], 'stale save does not resurrect the old auth token');
+assertSame(authTokenHash($rotatedToken), $afterStale['auth_token'], 'stale save does not resurrect the old auth token');
 assertSame($rotatedPasswordHash, $afterStale['password_hash'], 'stale save does not resurrect the old password hash');
 assertSame($rotatedRecoveryHash, $afterStale['recovery_key_hash'], 'stale save does not resurrect the old recovery hash');
 
@@ -1032,7 +1064,7 @@ $r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $t
 assertSame(200, $r['status'], 'credentials update works after rotation');
 $stored = getDb()->query("SELECT password_hash FROM settings WHERE id = 'settings'")->fetchColumn();
 assertTrue(verifyPasswordSecret('s3cret-pw', $stored), 'credentials update stores the new password');
-assertSame($token, settingsFetch()['auth_token'], 'credentials update does not change the auth token');
+assertSame(authTokenHash($token), settingsFetch()['auth_token'], 'credentials update does not change the auth token');
 
 // Rotation still works over HTTP and preserves other columns.
 $r = req('POST', '/api/settings/rotate-token', ['headers' => ['X-Auth-Token' => $token]]);
@@ -1150,10 +1182,10 @@ group('Onboarding Rate Limit');
 getDb()->exec("DELETE FROM login_attempts WHERE bucket = 'onboarding'");
 for ($i = 1; $i <= 5; $i++) {
     $spoof = ['X-Real-IP' => "203.0.113.{$i}", 'X-Forwarded-For' => "198.51.100.{$i}"];
-    $r = req('POST', '/api/onboarding', ['headers' => $spoof, 'json' => ['title' => 'RL']]);
+    $r = req('POST', '/api/onboarding', ['headers' => $spoof, 'json' => ['title' => 'RL', 'username' => 'admin', 'password' => 'long-enough']]);
     assertSame(400, $r['status'], "onboarding attempt {$i} is allowed through (400 conflict)");
 }
-$r = req('POST', '/api/onboarding', ['headers' => ['X-Real-IP' => '203.0.113.99', 'X-Forwarded-For' => '198.51.100.99'], 'json' => ['title' => 'RL']]);
+$r = req('POST', '/api/onboarding', ['headers' => ['X-Real-IP' => '203.0.113.99', 'X-Forwarded-For' => '198.51.100.99'], 'json' => ['title' => 'RL', 'username' => 'admin', 'password' => 'long-enough']]);
 assertSame(429, $r['status'], 'sixth onboarding attempt is rate limited');
 assertContains('Too many onboarding', $r['json']['message'] ?? '', 'rate-limit message matches');
 
@@ -1299,7 +1331,7 @@ group('Web Settings Update Form');
 
 $login = webLogin('s3cret-pw', 'admin', '198.51.100.14');
 $jar = $login['jar'];
-$r = req('POST', '/settings/update', ['cookie' => $jar, 'form' => ['_csrf' => $login['csrf'], 'title' => 'Web Form Blog']]);
+$r = req('POST', '/settings/update', ['cookie' => $jar, 'form' => ['_csrf' => freshCsrf($jar), 'title' => 'Web Form Blog']]);
 assertSame(302, $r['status'], '/settings/update redirects after saving');
 assertSame('/settings', $r['headers']['location'] ?? null, '/settings/update redirects to /settings');
 $r = req('GET', '/api/settings');
@@ -1370,7 +1402,7 @@ group('Web Logout');
 
 $login = webLogin('s3cret-pw', 'admin', '198.51.100.13');
 $jar = $login['jar'];
-$r = req('POST', '/logout', ['cookie' => $jar, 'form' => ['_csrf' => $login['csrf']]]);
+$r = req('POST', '/logout', ['cookie' => $jar, 'form' => ['_csrf' => freshCsrf($jar)]]);
 assertSame(302, $r['status'], 'logout redirects');
 $r = req('GET', '/post/test-post', ['cookie' => $jar]);
 assertSame(404, $r['status'], 'logout clears the session');
@@ -2007,6 +2039,87 @@ $r = req('GET', '/search?q=' . urlencode(str_repeat('renderquixotic ', 100)));
 assertSame(200, $r['status'], 'oversized search query returns 200');
 assertContains('RenderPage', $r['body'], 'oversized search query is truncated, not rejected');
 assertNotContains('RenderDraft', $r['body'], 'oversized search query excludes drafts');
+// ─── MISC LOW HARDENING ───────────────────────────────────
+group('Misc Low Hardening');
+
+// Open redirect: backslash / control / encoded variants are rejected.
+assertSame('/', safeRedirectPath('/\\evil.example'), 'backslash redirect is reset to /');
+assertSame('/', safeRedirectPath('//evil.example'), 'protocol-relative redirect is reset to /');
+assertSame('/', safeRedirectPath('/%5cevil.example'), 'encoded-backslash redirect is reset to /');
+assertSame('/', safeRedirectPath('/%2fevil.example'), 'encoded-slash redirect is reset to /');
+assertSame('/', safeRedirectPath("/panel\r\nLocation: https://evil.example"), 'control characters in redirect are rejected');
+assertSame('/', safeRedirectPath(['x']), 'non-string redirect is reset to /');
+assertSame('/panel', safeRedirectPath('/panel'), 'a same-site redirect is kept');
+$r = req('GET', '/login?redirect=' . urlencode('/\\evil.example'));
+assertContains('name="redirect" value="/"', $r['body'], 'login page resets a backslash redirect target');
+
+// Settings type/length validation (400, never 500).
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => ['x']]]);
+assertSame(400, $r['status'], 'PUT settings with an array title returns 400');
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => str_repeat('a', 201)]]);
+assertSame(400, $r['status'], 'PUT settings with an overlong title returns 400');
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['custom_scripts' => ['x']]]);
+assertSame(400, $r['status'], 'PUT settings with array custom_scripts returns 400');
+$r = req('PUT', '/api/settings', ['headers' => ['X-Auth-Token' => $token], 'json' => ['show_docs' => ['x']]]);
+assertSame(400, $r['status'], 'PUT settings with array show_docs returns 400');
+
+// Credentials validation + missing username = unchanged (username is 'editor' here).
+$r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $token], 'json' => ['password' => ['x']]]);
+assertSame(400, $r['status'], 'credentials with an array password returns 400');
+$stored = getDb()->query("SELECT password_hash FROM settings WHERE id = 'settings'")->fetchColumn();
+assertTrue(!verifyPasswordSecret('Array', $stored), 'array password was not stored as "Array"');
+$r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $token], 'json' => ['password' => 'short']]);
+assertSame(400, $r['status'], 'credentials with a short password returns 400');
+$r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $token], 'json' => ['username' => ['x'], 'password' => 'long-enough']]);
+assertSame(400, $r['status'], 'credentials with an array username returns 400');
+$r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $token], 'json' => ['password' => 'panel-pass']]);
+assertSame(200, $r['status'], 'password-only credentials update returns 200');
+assertSame('editor', $r['json']['username'] ?? null, 'missing username leaves the username unchanged');
+$r = req('PUT', '/api/settings/credentials', ['headers' => ['X-Auth-Token' => $token], 'json' => ['username' => '', 'password' => 'panel-pass']]);
+assertSame('editor', $r['json']['username'] ?? null, 'blank username leaves the username unchanged');
+
+// CSRF: empty tokens never validate; the token rotates on login.
+assertSame(false, csrfTokenValid('', ''), 'empty CSRF token does not validate against empty');
+assertSame(false, csrfTokenValid('abc', ''), 'empty supplied CSRF token is rejected');
+assertSame(false, csrfTokenValid('abc', null), 'missing CSRF token is rejected');
+assertSame(false, csrfTokenValid('abc', ['abc']), 'array CSRF token is rejected');
+assertSame(true, csrfTokenValid('abc', 'abc'), 'matching CSRF token validates');
+$rot = webLogin('panel-pass', 'editor', '198.51.100.40');
+assertSame(302, $rot['post']['status'], 'login for CSRF rotation succeeds');
+$rotCsrf = freshCsrf($rot['jar']);
+assertTrue($rot['preCsrf'] !== '' && $rotCsrf !== '' && $rot['preCsrf'] !== $rotCsrf, 'CSRF token rotates on login');
+$r = req('POST', '/settings/update', ['cookie' => $rot['jar'], 'form' => ['_csrf' => $rot['preCsrf'], 'title' => 'Stale CSRF']]);
+assertSame(403, $r['status'], 'the pre-login CSRF token is rejected after login');
+$r = req('POST', '/settings/update', ['cookie' => $rot['jar'], 'form' => ['_csrf' => '', 'title' => 'Empty CSRF']]);
+assertSame(403, $r['status'], 'an empty CSRF token is rejected over HTTP');
+
+// Session ini hardening.
+$ini = sessionIniSettings();
+assertSame('1', $ini['session.use_strict_mode'] ?? null, 'session strict mode is enabled');
+assertSame('1', $ini['session.use_only_cookies'] ?? null, 'session only-cookies is enabled');
+assertSame('0', $ini['session.use_trans_sid'] ?? null, 'session trans-sid is disabled');
+
+// Generic 500 + display_errors off.
+[$status, $contentType, $body] = genericServerErrorResponse('/api/posts');
+assertSame(500, $status, 'generic error response is a 500');
+assertNotContains('exception', strtolower($body), 'generic API 500 leaks no exception detail');
+[$status, $contentType, $body] = genericServerErrorResponse('/panel');
+assertSame(500, $status, 'generic web error response is a 500');
+assertContains('Internal Server Error', $body, 'generic web 500 is a plain error page');
+assertContains("ini_set('display_errors', '0')", file_get_contents(__DIR__ . '/index.php'), 'display_errors is turned off');
+
+// LIKE wildcards match literally in short-query search.
+req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => '100% Coverage', 'body' => 'x', 'status' => 'published']]);
+req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => '1000 Coverage', 'body' => 'x', 'status' => 'published']]);
+req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'Under_score Post', 'body' => 'x', 'status' => 'published']]);
+req('POST', '/api/posts', ['headers' => ['X-Auth-Token' => $token], 'json' => ['title' => 'UnderXscore Post', 'body' => 'x', 'status' => 'published']]);
+$r = req('GET', '/search?q=' . urlencode('%'));
+assertContains('100% Coverage', $r['body'], 'searching % finds the literal-percent title');
+assertNotContains('1000 Coverage', $r['body'], 'searching % does not act as a wildcard');
+$r = req('GET', '/search?q=' . urlencode('_'));
+assertContains('Under_score Post', $r['body'], 'searching _ finds the literal-underscore title');
+assertNotContains('UnderXscore Post', $r['body'], 'searching _ does not act as a wildcard');
+assertSame('100\\%\\_\\\\', escapeLike('100%_\\'), 'escapeLike escapes %, _ and backslash');
 
 // ─── IMPORTER ─────────────────────────────────────────────
 group('Importer');
