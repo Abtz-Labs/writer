@@ -6628,14 +6628,31 @@ function serveLoginPost(array $m): never
     $isValid = hash_equals((string) $settingsRow['username'], $rawUsername) && ($passwordOk || $recoveryOk);
     if ($isValid && $recoveryOk && !$passwordOk) {
       $newKey = generateRecoveryKey();
-      $settingsRow['recovery_key_hash'] = hashRecoveryKey($newKey);
-      $settingsRow['updated_at'] = isoNow();
-      settingsSave($settingsRow);
-      $_SESSION['flash_recovery_key'] = $newKey;
+      // Re-verify against the fresh row inside the write transaction: if the
+      // recovery key was already rotated (or credentials changed) since the
+      // read above, this login must not resurrect or overwrite anything.
+      $rotated = settingsUpdateColumns(
+        ['recovery_key_hash' => hashRecoveryKey($newKey)],
+        fn(array $row): bool => hash_equals((string) $row['username'], $rawUsername)
+          && verifyRecoveryKey($rawPassword, (string) $row['recovery_key_hash'])
+      );
+      if ($rotated) {
+        $_SESSION['flash_recovery_key'] = $newKey;
+        $settingsRow = settingsFetch() ?? $settingsRow;
+      } else {
+        $isValid = false;
+      }
     } elseif ($isValid && $passwordOk && passwordNeedsRehash((string) $settingsRow['password_hash'])) {
-      $settingsRow['password_hash'] = hashPasswordSecret($rawPassword);
-      $settingsRow['updated_at'] = isoNow();
-      settingsSave($settingsRow);
+      $rehashed = settingsUpdateColumns(
+        ['password_hash' => hashPasswordSecret($rawPassword)],
+        fn(array $row): bool => hash_equals((string) $row['username'], $rawUsername)
+          && verifyPasswordSecret($rawPassword, (string) $row['password_hash'])
+      );
+      if ($rehashed) {
+        $settingsRow = settingsFetch() ?? $settingsRow;
+      } else {
+        $isValid = false;
+      }
     }
   }
 
@@ -6953,7 +6970,72 @@ function settingsFetch(): ?array
   return $row === false ? null : $row;
 }
 
-function settingsSave(array $s): void
+/**
+ * Column-scoped settings update: only the named columns are written, so a
+ * request holding a stale row can never resurrect a rotated auth_token,
+ * password_hash or recovery_key_hash by saving the whole row back.
+ *
+ * When $guard is given it runs against the freshly-read row inside a
+ * BEGIN IMMEDIATE transaction, so the check and the write are atomic with
+ * respect to other writers; a failing guard writes nothing. Returns false
+ * when the guard fails or no settings row exists.
+ */
+function settingsUpdateColumns(array $fields, ?callable $guard = null): bool
+{
+  $columns = [
+    'title', 'author', 'description', 'username', 'password_hash',
+    'recovery_key_hash', 'auth_token', 'about', 'custom_scripts',
+    'csp_script_domains', 'onboarding_complete', 'show_docs',
+    'created_at', 'updated_at',
+  ];
+  // Invariant: only the auth token hash is ever persisted.
+  if (isset($fields['auth_token']) && is_string($fields['auth_token'])
+    && $fields['auth_token'] !== '' && !isHashedAuthToken($fields['auth_token'])) {
+    $fields['auth_token'] = authTokenHash($fields['auth_token']);
+  }
+  $sets = [];
+  $values = [];
+  foreach ($columns as $column) {
+    if (array_key_exists($column, $fields)) {
+      $sets[] = $column . ' = ?';
+      $values[] = in_array($column, ['onboarding_complete', 'show_docs'], true)
+        ? (int) $fields[$column]
+        : $fields[$column];
+    }
+  }
+  if (!array_key_exists('updated_at', $fields)) {
+    $sets[] = 'updated_at = ?';
+    $values[] = isoNow();
+  }
+  $db = getDb();
+  $db->exec('BEGIN IMMEDIATE');
+  try {
+    if ($guard !== null) {
+      $row = settingsFetch();
+      if ($row === null || !$guard($row)) {
+        $db->exec('ROLLBACK');
+        return false;
+      }
+    }
+    $stmt = $db->prepare("UPDATE settings SET " . implode(', ', $sets) . " WHERE id = 'settings'");
+    $stmt->execute($values);
+    if ($stmt->rowCount() === 0) {
+      $db->exec('ROLLBACK');
+      return false;
+    }
+    $db->exec('COMMIT');
+    return true;
+  } catch (Throwable $e) {
+    try {
+      $db->exec('ROLLBACK');
+    } catch (Throwable) {
+    }
+    throw $e;
+  }
+}
+
+/** Insert the initial settings row (onboarding only; never replaces). */
+function settingsInsert(array $s): void
 {
   // Invariant: only the hash is ever persisted. A caller holding a freshly
   // generated (or legacy plaintext) raw token keeps it in memory only;
@@ -6963,7 +7045,7 @@ function settingsSave(array $s): void
     $authToken = authTokenHash($authToken);
   }
   $stmt = getDb()->prepare(
-    'INSERT OR REPLACE INTO settings
+    'INSERT INTO settings
         (id, title, author, description, username, password_hash, recovery_key_hash,
          auth_token, about, custom_scripts, csp_script_domains, onboarding_complete,
          show_docs, created_at, updated_at)
@@ -7049,45 +7131,40 @@ function apiOnboarding(array $input): never
   $passwordHash = jsTruthy($password) ? hashPasswordSecret((string) $password) : '';
   $authToken = generateToken(32);
   $recoveryKey = generateRecoveryKey();
-  // Atomic claim: BEGIN IMMEDIATE serializes concurrent first-run requests,
-  // and onboarding_complete is re-checked inside the transaction, so exactly
-  // one setup can win and later attempts conflict instead of overwriting.
-  $db = getDb();
-  $db->exec('BEGIN IMMEDIATE');
-  try {
-    $current = settingsFetch();
-    if ($current !== null && (int) $current['onboarding_complete'] === 1) {
-      $db->exec('ROLLBACK');
+  $data = [
+    'id' => 'settings',
+    'title' => $title,
+    'author' => $input['author'] ?? '',
+    'description' => $input['description'] ?? '',
+    // custom_scripts is deliberately not accepted during onboarding: it is
+    // an authenticated settings change, not a first-run input.
+    'custom_scripts' => '',
+    'username' => $input['username'] ?? '',
+    'password_hash' => $passwordHash,
+    'recovery_key_hash' => hashRecoveryKey($recoveryKey),
+    'auth_token' => $authToken,
+    'about' => $existing['about'] ?? '',
+    'csp_script_domains' => $existing['csp_script_domains'] ?? '',
+    'onboarding_complete' => 1,
+    'show_docs' => $existing['show_docs'] ?? 1,
+    'created_at' => $existing['created_at'] ?? isoNow(),
+    'updated_at' => isoNow(),
+  ];
+  // Atomic claim: INSERT is unique on the fixed id (a concurrent first-run
+  // loser conflicts), and the incomplete-row update re-checks
+  // onboarding_complete inside BEGIN IMMEDIATE, so exactly one setup wins.
+  if ($existing === null) {
+    try {
+      settingsInsert($data);
+    } catch (PDOException $e) {
+      // Lost a concurrent first-run race: the row now exists.
       jsonResponse(['error' => 'Conflict', 'message' => 'Blog is already configured. Use PUT to update.'], 400);
     }
-    $data = [
-      'id' => 'settings',
-      'title' => $title,
-      'author' => $input['author'] ?? '',
-      'description' => $input['description'] ?? '',
-      // custom_scripts is deliberately not accepted during onboarding: it is
-      // an authenticated settings change, not a first-run input.
-      'custom_scripts' => '',
-      'username' => $input['username'] ?? '',
-      'password_hash' => $passwordHash,
-      'recovery_key_hash' => hashRecoveryKey($recoveryKey),
-      'auth_token' => $authToken,
-      'about' => $current['about'] ?? '',
-      'csp_script_domains' => $current['csp_script_domains'] ?? '',
-      'onboarding_complete' => 1,
-      'show_docs' => $current['show_docs'] ?? 1,
-      'created_at' => $current['created_at'] ?? isoNow(),
-      'updated_at' => isoNow(),
-    ];
-    settingsSave($data);
-    $db->exec('COMMIT');
-  } catch (Throwable $e) {
-    try {
-      $db->exec('ROLLBACK');
-    } catch (Throwable) {
-      // Transaction already ended (e.g. the conflict response above exits).
+  } else {
+    $saved = settingsUpdateColumns($data, fn(array $row): bool => (int) $row['onboarding_complete'] !== 1);
+    if (!$saved) {
+      jsonResponse(['error' => 'Conflict', 'message' => 'Blog is already configured. Use PUT to update.'], 400);
     }
-    throw $e;
   }
   clearSetupTokenFile();
   clearOGCache('site');
@@ -7111,9 +7188,11 @@ function executeRotateToken(): array
   }
   $oldVersion = storedAuthTokenHash($settings);
   $rawToken = generateToken(32);
-  $settings['auth_token'] = $rawToken;
-  $settings['updated_at'] = isoNow();
-  settingsSave($settings); // persists only the hash
+  // Only the auth_token column is written, and settingsUpdateColumns persists
+  // its hash; other columns (and any concurrent credential change) survive.
+  if (!settingsUpdateColumns(['auth_token' => $rawToken])) {
+    jsonResponse(['error' => 'Not Found', 'message' => 'Blog not configured.'], 404);
+  }
   // Other sessions are invalidated by the version change; the session that
   // performed the rotation (settings UI) stays signed in.
   $sessionHash = $_SESSION['authTokenHash'] ?? '';
@@ -7141,20 +7220,32 @@ function apiRotateTokenRequest(array $m): never
 function applySettingsUpdate(array $input, array $settings): array
 {
   $has = fn(string $k): bool => array_key_exists($k, $input);
-  $updated = $settings;
-  foreach (['title', 'author', 'description', 'about', 'custom_scripts', 'csp_script_domains', 'show_docs'] as $field) {
+  // Only the fields the caller actually sent are written; credential columns
+  // are never part of a settings update, so a stale request cannot undo a
+  // concurrent token/password/recovery rotation.
+  $fields = [];
+  foreach (['title', 'author', 'description', 'about', 'custom_scripts', 'csp_script_domains'] as $field) {
     if ($has($field)) {
-      $updated[$field] = $input[$field];
+      $fields[$field] = $input[$field];
     }
   }
   if ($has('show_docs')) {
     // JSON sends a real boolean; the HTML form fallback sends "on".
-    $updated['show_docs'] = is_bool($input['show_docs']) ? $input['show_docs'] : jsTruthy($input['show_docs']);
+    $fields['show_docs'] = is_bool($input['show_docs']) ? $input['show_docs'] : jsTruthy($input['show_docs']);
   }
-  $updated['updated_at'] = isoNow();
-  settingsSave($updated);
+  // Re-verify the auth version against the fresh row inside the write
+  // transaction: if the token was rotated after authentication, this request
+  // is no longer authenticated and must not write at all.
+  $expectedVersion = storedAuthTokenHash($settings);
+  $saved = settingsUpdateColumns(
+    $fields,
+    fn(array $row): bool => $expectedVersion !== '' && hash_equals($expectedVersion, storedAuthTokenHash($row))
+  );
+  if (!$saved) {
+    jsonResponse(['error' => 'Unauthorized', 'message' => 'Invalid auth token'], 401);
+  }
   clearOGCache('site');
-  return $updated;
+  return settingsFetch() ?? $settings;
 }
 
 function apiUpdateSettings(array $input): never
@@ -7165,14 +7256,21 @@ function apiUpdateSettings(array $input): never
 function applyCredentialsUpdate(array $input, array $settings): array
 {
   $username = $input['username'] ?? null;
-  $updated = $settings;
-  $updated['username'] = jsTruthy($username) ? $username : '';
+  // Hash before taking the write lock; only credential columns are written,
+  // so this cannot resurrect a concurrently rotated token/recovery key.
+  $fields = ['username' => jsTruthy($username) ? $username : ''];
   if (jsTruthy($input['password'] ?? null)) {
-    $updated['password_hash'] = hashPasswordSecret((string) $input['password']);
+    $fields['password_hash'] = hashPasswordSecret((string) $input['password']);
   }
-  $updated['updated_at'] = isoNow();
-  settingsSave($updated);
-  return $updated;
+  $expectedVersion = storedAuthTokenHash($settings);
+  $saved = settingsUpdateColumns(
+    $fields,
+    fn(array $row): bool => $expectedVersion !== '' && hash_equals($expectedVersion, storedAuthTokenHash($row))
+  );
+  if (!$saved) {
+    jsonResponse(['error' => 'Unauthorized', 'message' => 'Invalid auth token'], 401);
+  }
+  return settingsFetch() ?? $settings;
 }
 
 function apiUpdateCredentials(array $input): never
