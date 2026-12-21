@@ -82,7 +82,7 @@ if (php_sapi_name() === 'cli-server') {
 // CONFIGURATION
 // ============================================================================
 
-define('APP_VERSION', '2.0.0');
+define('APP_VERSION', '2.0.1');
 define('DB_FILE', getenv('WRITER_DB_PATH') ?: __DIR__ . '/writer.sqlite');
 define('OG_DIR', getenv('WRITER_OG_DIR') ?: __DIR__ . '/og-images');
 define('OG_FONT', __DIR__ . '/assets/fonts/DejaVuSans.ttf');

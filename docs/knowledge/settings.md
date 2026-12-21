@@ -41,7 +41,7 @@ Everything else is configured in the app: the CSP is built from defaults plus
 
 | Constant           | Value                  | Purpose                              |
 | ------------------ | ---------------------- | ------------------------------------ |
-| `APP_VERSION`      | `2.0.0`                | Version (mirrored in `package.json`) |
+| `APP_VERSION`      | `2.0.1`                | Version (mirrored in `package.json`) |
 | `SESSION_LIFETIME` | `86400`                | Session length in seconds            |
 | `PAGE_SIZE`        | `10`                   | Default API/page post count          |
 | `GIST_CACHE_TTL`   | `3600`                 | Gist cache lifetime in seconds       |
