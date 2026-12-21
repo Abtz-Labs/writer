@@ -36,12 +36,13 @@ and `/og/*` stay reachable so machine clients and monitoring keep working.
 | `POST`   | `/api/posts`                  | Yes — `{ title, body, tags[], cover_image?, status?, published_at? }` |
 | `PUT`    | `/api/posts/:slug`            | Yes — partial update                                                  |
 | `DELETE` | `/api/posts/:slug`            | Yes — returns `confirmation_url`                                      |
-| `GET`    | `/api/settings`               | No — strips `auth_token` and `username`                               |
-| `POST`   | `/api/onboarding`             | No — rate limited to 5/hour                                           |
+| `GET`    | `/api/settings`               | No — public fields only; full settings with `X-Auth-Token`            |
+| `POST`   | `/api/onboarding`             | No — requires setup token, rate limited to 5/hour                     |
 | `PUT`    | `/api/settings`               | Yes                                                                   |
 | `PUT`    | `/api/settings/credentials`   | Yes — `{ username, password }`                                        |
 | `POST`   | `/api/settings/rotate-token`  | Yes — returns `confirmation_url`                                      |
 | `POST`   | `/api/confirm/:token`         | Yes — executes the pending destructive action                         |
 
-Protected endpoints take the `X-Auth-Token` header. Destructive actions use the two-step
+Protected endpoints take the `X-Auth-Token` header; the panel/settings browser UI uses
+the session cookie plus `X-CSRF-Token` on mutations. Destructive actions use the two-step
 confirmation flow described in [Architecture](architecture.md#destructive-action-confirmation).

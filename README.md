@@ -114,6 +114,13 @@ that is not a valid IP address. Note the trade-off of leaving it unset behind
 a proxy: every visitor shares the proxy's `REMOTE_ADDR` bucket, so five failed
 logins lock out login for everyone for 15 minutes.
 
+### `WRITER_BASE_URL` and generated links
+
+Feeds, OG meta tags and API docs build absolute links from the request `Host`
+header after validating its syntax. A syntactically valid foreign host is still
+honoured (virtual hosting), so set `WRITER_BASE_URL=https://example.com` in
+production to pin the canonical origin and ignore `Host` entirely.
+
 ## Admin Panel
 
 Log in at `/login` with the username/password set during onboarding, or with the auth
@@ -127,7 +134,7 @@ post (or `?slug=<slug>`) loads it into the editor. Deleting a post asks for conf
 - **General** — blog title, author, description, "show API Docs link" toggle
 - **Credentials** — username and password
 - **About the Author** — a short bio shown in the sidebar (max 280 chars)
-- **Custom Scripts** — arbitrary tags injected into `<head>`, plus the CSP domain allow-list
+- **Custom Scripts** — arbitrary tags injected into `<head>` on public pages (never admin/auth pages), plus the validated CSP origin allow-list
 - **Security** — rotate the auth token (two-step confirmation)
 
 ## API Usage
@@ -199,11 +206,17 @@ sensitive files. It needs `mod_rewrite` and `AllowOverride All`.
 ### Nginx
 
 ```nginx
-location ~ \.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$ { deny all; }
-location ~ /\.git { deny all; }
+location ~ \.(sqlite3?|db)(-(wal|shm|journal))?$ { deny all; }
+location ~ \.(sql|bak|bkp|log|zip|tar\.gz|tgz|swp|swo|orig)$ { deny all; }
+location ~ ~$ { return 404; }
+location ~ /\. { deny all; }
+location ~ \.env(\..*)?$ { deny all; }
 location = /setup-token.txt { return 404; }
 location = /tests.php { return 404; }
 location = /import.php { return 404; }
+location ^~ /storage/ { deny all; }
+location ~ ^/(storage|docs)/.*\.(json|md)$ { deny all; }
+location ~ ^/[^/]*\.config\.json$ { deny all; }
 
 location / {
     try_files $uri /index.php$is_args$args;

@@ -21,8 +21,16 @@ fastcgi_param WRITER_DB_PATH /var/data/writer.sqlite;
 Environment=WRITER_DB_PATH=/var/data/writer.sqlite
 ```
 
-The application blocks `.sqlite`, `.env` and `.git` paths internally; your web server
-should also deny them as a second layer.
+The application blocks database files and their sidecars, dumps/backups/archives, dotfiles
+and dot-dirs, `setup-token.txt`, `storage/`, docs/data files and deploy config internally;
+your web server should enforce the same rules as a second layer.
+
+Additional environment variables (see [Settings](settings.md)):
+
+- `WRITER_TRUST_PROXY` — `cloudflare` or `1` only when a proxy is the sole ingress.
+- `WRITER_SETUP_TOKEN` — first-run setup token; unset it after onboarding.
+- `WRITER_BASE_URL` — pin the canonical origin (e.g. `https://example.com`) so generated
+  links ignore the request `Host` header.
 
 ## Apache
 
@@ -33,10 +41,17 @@ sensitive files (`tests.php`, `import.php`). It needs `mod_rewrite` and
 ## Nginx
 
 ```nginx
-location ~ \.(sqlite3?(-(wal|shm))?|db|sql|env|bak|log)$ { deny all; }
-location ~ /\.git { deny all; }
+location ~ \.(sqlite3?|db)(-(wal|shm|journal))?$ { deny all; }
+location ~ \.(sql|bak|bkp|log|zip|tar\.gz|tgz|swp|swo|orig)$ { deny all; }
+location ~ ~$ { return 404; }
+location ~ /\. { deny all; }
+location ~ \.env(\..*)?$ { deny all; }
+location = /setup-token.txt { return 404; }
 location = /tests.php { return 404; }
 location = /import.php { return 404; }
+location ^~ /storage/ { deny all; }
+location ~ ^/(storage|docs)/.*\.(json|md)$ { deny all; }
+location ~ ^/[^/]*\.config\.json$ { deny all; }
 
 location / {
     try_files $uri /index.php$is_args$args;

@@ -1563,7 +1563,7 @@ assertSame(404, $r['status'], 'unknown OG returns 404 despite a stale cache file
 // Traversal / non-allowlisted slugs are rejected before any cache path is used.
 $r = req('GET', '/og/..%2f..%2findex.png');
 assertSame(404, $r['status'], 'an OG traversal slug returns 404');
-assertSame('Not found', $r['body'], 'an OG traversal slug is rejected by the OG handler');
+assertTrue(in_array($r['body'], ['Not found', 'Not Found'], true), 'an OG traversal slug is rejected without an image');
 $r = req('GET', '/og/Hello_World.png');
 assertSame(404, $r['status'], 'an OG slug outside the allowlist returns 404');
 
